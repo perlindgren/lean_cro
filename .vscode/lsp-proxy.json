@@ -1,0 +1,8 @@
+[
+    {
+        "languageId": "lean4",
+        "command": "./.lake/packages/lean-fmt/.lake/build/bin/lean-fmt",
+        "args": ["lsp", "--root", "."],
+        "fileExtensions": [".lean"]
+    }
+]

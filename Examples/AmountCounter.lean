@@ -1,29 +1,44 @@
-import LeanCro.Reactive
+import Examples.ReactiveExample
 
-reactive AmountCounter (friend : AmountCounter) where
-  state : Int := 0
+open CRO
 
-  request value : Int := state
+interface AmountCounter where
+  value : Request Int
+  increase : Int → Request Unit
+  decrease : Int → Request Int
+  tick : Int → Action
 
-  request decrease (amount : Int) : Int := do
-    write (← state) - amount
-    state
+reactive LinkedAmountCounter (friend : Ref AmountCounter) implements AmountCounter where
+  count : Int := 0
 
-  action increase (amount : Int) := do
-    write (← state) + amount
+  value : Request Int := pure count
+
+  increase (amount : Int) : Request Unit := do
+    count := count + amount
     let _ ← sync friend.decrease amount
-    async friend (.increase amount)
+    async friend.tick amount
 
-network AmountCounters where
-  ca := AmountCounter(cb)
-  cb := AmountCounter(ca)
+  decrease (amount : Int) : Request Int := do
+    count := count - amount
+    return count
 
-def amountCounterExample : Int × Int × Nat := runST fun _ => do
-  let counters ← AmountCounters.new
-  counters.ca.enqueue (.increase 7)
-  let executed ← counters.ca.run 1
-  return (← counters.ca.value, ← counters.cb.value, executed)
+  tick (amount : Int) : Action := do
+    sync self.increase amount
 
-#eval amountCounterExample -- (7, -7, 1)
+reactive AmountRoot (amount : Int) implements Startup where
+  ca := LinkedAmountCounter cb
+  cb := LinkedAmountCounter ca
+
+  run : Request Unit := do
+    async ca.tick amount
+
+system AmountCounters (amount : Int) where
+  root := AmountRoot amount
+
+def amountCounterExample : Int × Int × Nat :=
+  let ((_, steps), machine) := AmountCounters.run 7 1
+  (machine.store.root__ca__count, machine.store.root__cb__count, steps)
+
+#eval amountCounterExample
 
 example : amountCounterExample = (7, -7, 1) := by native_decide

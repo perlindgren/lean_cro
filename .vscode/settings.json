@@ -1,5 +1,19 @@
 {
+    "[lean4]": {
+        "editor.defaultFormatter": "mjmorales.generic-lsp-proxy",
+        "editor.formatOnSave": true,
+        "editor.formatOnSaveMode": "file"
+    },
+    "[json]": {
+        "editor.defaultFormatter": "vscode.json-language-features",
+        "editor.formatOnSave": true
+    },
+    "[jsonc]": {
+        "editor.defaultFormatter": "vscode.json-language-features",
+        "editor.formatOnSave": true
+    },
     "cSpell.ignoreWords": [
         "Repr"
-    ]
+    ],
+    "editor.formatOnSave": true
 }

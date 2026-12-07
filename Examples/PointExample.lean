@@ -1,5 +1,7 @@
 import Examples.AmountCounter
 
+open CRO
+
 namespace PointExample
 
 structure Point where
@@ -7,69 +9,50 @@ structure Point where
   y : Int := 0
   deriving Repr, DecidableEq
 
--- Reuse the DSL counter from AmountCounter.lean, rather than define a new one.
--- The friend is immutable; only the stored Point is mutable.
-structure PointObject (s : Type) (n : Nat) where
-  private mk ::
-  private contents : ST.Ref s Point
-  friend : AmountCounter.Object s n
+interface PointView where
+  value : Request Point
+  increaseX : Int → Request Unit
+  decreaseY : Int → Request Unit
 
-namespace PointObject
+reactive LinkedPoint (friend : Ref AmountCounter) implements PointView where
+  position : Point := {}
 
-def new (friend : AmountCounter.Object s n) (initial : Point := {}) :
-    ST s (PointObject s n) := do
-  let contents ← ST.mkRef initial
-  return ⟨contents, friend⟩
+  value : Request Point := pure position
 
-def value (self : PointObject s n) : ST s Point := self.contents.get
+  increaseX (amount : Int) : Request Unit := do
+    sync friend.increase amount
+    let x ← sync friend.value
+    position := { position with x := x }
 
--- Execute the existing counter's increase immediately, then read its result.
--- Its original behavior (decreasing its friend and queuing feedback) is retained.
-def increase_x (self : PointObject s n) (amount : Int := 1) : ST s Int := do
-  sync self.friend.increase amount
-  let x ← sync self.friend.value
-  let point ← self.contents.get
-  self.contents.set { point with x := x }
-  return x
+  decreaseY (amount : Int) : Request Unit := do
+    let y ← sync friend.decrease amount
+    position := { position with y := y }
 
-def decrease_y (self : PointObject s n) (amount : Int := 1) : ST s Int := do
-  let y ← sync self.friend.decrease amount
-  let point ← self.contents.get
-  self.contents.set { point with y := y }
-  return y
+interface PointStartup where
+  run : Request (Point × Point)
 
-end PointObject
+reactive PointRoot implements PointStartup where
+  ca := LinkedAmountCounter cb
+  cb := LinkedAmountCounter ca
+  point := LinkedPoint ca
 
-def exampleResult : Point × Point × Int × Int := runST fun _ => do
-  let counters ← AmountCounters.new
-  let point ← PointObject.new counters.ca
-  let _ ← point.increase_x 7
-  let first ← point.value              -- { x := 7, y := 0 }
-  let _ ← point.decrease_y 2
-  let second ← point.value             -- { x := 7, y := 5 }
-  return (first, second, ← counters.ca.value, ← counters.cb.value)
+  run : Request (Point × Point) := do
+    sync point.increaseX 7
+    let first ← sync point.value
+    sync point.decreaseY 2
+    let second ← sync point.value
+    return (first, second)
 
-#eval exampleResult -- ({ x := 7, y := 0 }, { x := 7, y := 5 }, 5, -7)
+system Points where
+  root := PointRoot
+
+def exampleResult : Point × Point × Int × Int :=
+  let (((first, second), _), machine) := Points.run 0
+  (first, second, machine.store.root__ca__count, machine.store.root__cb__count)
+
+#eval exampleResult
 
 example : exampleResult = ({ x := 7, y := 0 }, { x := 7, y := 5 }, 5, -7) :=
   by native_decide
-
--- The point holds the actual supplied instance: external changes are visible.
-example : (runST fun _ => do
-    let counters ← AmountCounters.new
-    let point ← PointObject.new counters.ca
-    let _ ← counters.ca.decrease (-4)
-    let _ ← point.increase_x
-    return (← point.value, ← counters.ca.value, ← counters.cb.value))
-    = ({ x := 5, y := 0 }, 5, -1) := by native_decide
-
--- The reused counter's feedback message is still executable on its own queue.
-example : (runST fun _ => do
-    let counters ← AmountCounters.new
-    let point ← PointObject.new counters.ca
-    let _ ← point.increase_x 7
-    let executed ← counters.ca.run 1
-    return (executed, ← counters.ca.value, ← counters.cb.value, ← point.value))
-    = (1, 0, 0, { x := 7, y := 0 }) := by native_decide
 
 end PointExample

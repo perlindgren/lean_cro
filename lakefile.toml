@@ -11,3 +11,8 @@ name = "Examples"
 [[lean_exe]]
 name = "lean_cro"
 root = "Main"
+
+[[require]]
+name = "lean-fmt"
+git = "https://github.com/jcreinhold/lean-fmt"
+rev = "v4.36.0"

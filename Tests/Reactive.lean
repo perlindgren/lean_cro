@@ -1,79 +1,84 @@
-import Examples.ReactiveExample
-import Examples.AmountCounter
+import Examples.PointExample
 
--- Payloads stay queued, preserve order, and survive feedback to the friend.
-example : (runST fun _ => do
-    let counters ← AmountCounters.new
-    counters.ca.enqueue (.increase 7)
-    counters.ca.enqueue (.increase (-2))
-    let before ← counters.ca.value
-    let _ ← counters.ca.run 2
-    let a ← counters.ca.value
-    let b ← counters.cb.value
-    let _ ← counters.ca.run 1
-    return (before, a, b, ← counters.ca.value, ← counters.cb.value))
-    = (0, 5, -5, -2, 2) := by native_decide
+open CRO
 
-example : (runST fun _ => do
-    let counters ← AmountCounters.new
-    let a ← sync counters.ca.decrease (-4)
-    let b ← sync counters.ca.decrease 0
-    return (a, b)) = (4, 4) := by native_decide
+private def counts (steps : Nat) (amount : Int) : Int × Int × Nat × Nat :=
+  let ((_, executed), machine) := AmountCounters.run amount steps
+  (machine.store.root__ca__count, machine.store.root__cb__count, executed, machine.pendingCount)
 
--- Enqueuing changes no state; one step updates both objects and queues work.
-example : (runST fun _ => do
-    let counters ← Counters.new
-    counters.ca.enqueue .increase
-    let before ← counters.ca.value
-    let first ← counters.ca.run 1
-    let a ← counters.ca.value
-    let b ← counters.cb.value
-    let second ← counters.cb.run 1
-    return (before, first, a, b, second, ← counters.ca.value, ← counters.cb.value))
-    = (0, 1, 1, -1, 1, 0, 0) := by native_decide
+-- Startup queues an action without executing it.
+example : counts 0 7 = (0, 0, 0, 1) := by native_decide
+example : counts 1 7 = (7, -7, 1, 1) := by native_decide
+example : counts 1 (-4) = (-4, 4, 1, 1) := by native_decide
+example : counts 2 7 = (0, 0, 2, 1) := by native_decide
 
-example : (runST fun _ => do
-    let counters ← Counters.new
-    counters.ca.enqueue .increase
-    let executed ← counters.ca.run 0
-    return (executed, ← counters.ca.value)) = (0, 0) := by native_decide
+-- The generated graph resolves the synchronous call through ca.friend to cb.
+example : Counters.model.resources Counters.model.startup = ["root.ca", "root.cb"] := by decide
 
-reactive Fifo where
-  state : List Nat := []
-  request value : List Nat := self.get
-  action first := do self.set ((← self.get) ++ [1])
-  action second := do self.set ((← self.get) ++ [2])
+private def firstTicket : Ticket := ⟨0, ⟨"root.cb", "tick"⟩⟩
 
-network Single where
-  only := Fifo()
+private def counterMilestones : List Event :=
+  (Counters.run Console.capture 1).2.trace.filter fun event =>
+    event == .queued firstTicket || event == .dispatched firstTicket ||
+      event == .returned Counters.model.startup
 
-example : (runST fun _ => do
-    let system ← Single.new
-    system.only.enqueue .first
-    system.only.enqueue .second
-    let executed ← system.only.run 10
-    return (← system.only.value, executed)) = ([1, 2], 2) := by native_decide
+-- The sample enqueues during startup and dispatches after the root returns.
+example : counterMilestones =
+    [.queued firstTicket, .returned Counters.model.startup, .dispatched firstTicket] := by
+  native_decide
 
--- Constructor parameters are named, ordered, and need not be called `friend`.
-reactive Linked (left : Linked) (right : Linked) where
-  state : Int := 0
-  request value : Int := state
-  request increment : Int := do
-    write (← state) + 1
-    state
-  action visit := do
-    let _ ← sync left.increment
-    let _ ← sync right.increment
-    pure ()
+-- This holds for arbitrary messages and states in the execution model.
+example (machine : Machine State Message) (entry : Pending Message)
+    (found : (dequeue.run machine).1 = some entry) :
+    .queued entry.ticket ∈ machine.trace :=
+  dequeued_was_queued machine entry found
 
-network Triangle where
-  a := Linked(b, c)
-  b := Linked(a, c)
-  c := Linked(a, b)
+interface Fifo where
+  run : Request Unit
+  append : Nat → Action
 
-example : (runST fun _ => do
-    let objects ← Triangle.new
-    objects.a.enqueue .visit
-    let _ ← objects.a.run 1
-    return (← objects.a.value, ← objects.b.value, ← objects.c.value))
-    = (0, 1, 1) := by native_decide
+reactive FifoRoot implements Fifo where
+  values : List Nat := []
+
+  run : Request Unit := do
+    async self.append 1
+    async self.append 2
+
+  append (value : Nat) : Action := do
+    values := values ++ [value]
+
+system FifoSystem where
+  root := FifoRoot
+
+example : (FifoSystem.run 10).2.store.root__values = [1, 2] := by native_decide
+example : (FifoSystem.run 10).1.2 = 2 := by native_decide
+
+interface TriangleNode where
+  increment : Request Unit
+  visit : Request Unit
+
+reactive Node (left : Ref TriangleNode) (right : Ref TriangleNode) implements TriangleNode where
+  count : Int := 0
+
+  increment : Request Unit := do
+    count := count + 1
+
+  visit : Request Unit := do
+    sync left.increment
+    sync right.increment
+
+reactive TriangleRoot implements Startup where
+  a := Node b c
+  b := Node a c
+  c := Node a b
+
+  run : Request Unit := do
+    sync a.visit
+
+system Triangle where
+  root := TriangleRoot
+
+example :
+    let store := (Triangle.run 0).2.store
+    (store.root__a__count, store.root__b__count, store.root__c__count) = (0, 1, 1) := by
+  native_decide

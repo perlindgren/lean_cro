@@ -1,82 +1,76 @@
-# Lean reactive objects
+# LeanCro
 
-A first Timber-inspired DSL, implemented in `LeanCro/Reactive.lean`, with a
-runnable example in `Examples/ReactiveExample.lean`.
+LeanCro is an experiment in expressing statically wired reactive systems as a Lean DSL. The runtime supplies environment values, initializes one root and its declared objects, and invokes the root's `run` request. The elaborator resolves object identities and message targets at compile time.
 
-```lean
-import LeanCro.Reactive
+## Counter example
 
-reactive Counter (friend : Counter) where
-  state : Int := 0
+Run the new example from the repository root.
 
-  request value : Int := state
-
-  request decrease : Int := do
-    write (← state) - 1
-    state
-
-  action increase := do
-    write (← state) + 1
-    let _ ← sync friend.decrease
-    async friend .increase
-
-network Counters where
-  ca := Counter(cb)
-  cb := Counter(ca)
+```sh
+lake build
+lake env lean Examples/ReactiveExample.lean
 ```
 
-`state` reads the current object's state as an ST computation; `write` replaces
-it. The state type can also be a user-defined record. `self` is the current
-object. `(friend : Counter)` explicitly declares an immutable, non-optional
-constructor parameter. `Counter(cb)` supplies it when creating `ca`, and the
-handler can use `friend` directly (or `self.friend`). No friend exists unless
-the class declares it. Multiple references, with arbitrary names, are supported:
-`reactive Node (left : Node) (right : Node) where ...`, instantiated as
-`Node(otherA, otherB)`. A class with no parameters is instantiated as `Class()`.
-Arguments are positional and their count is checked by Lean.
-
-Requests return typed results. `sync` executes an ordinary method call
-immediately; its result can be bound with `←`. All handlers are emitted in a
-Lean `mutual` block, so forward calls work and synchronous recursive cycles
-must pass Lean's termination checker. `sync` is notation, not a separate
-execution mechanism. Direct method calls also execute immediately, including
-direct calls to action implementations.
-
-`async target .actionName` queues a typed action message and
-returns without executing the handler. Queues hold data rather than recursive
-closures. Only actions have message constructors; requests cannot be queued.
-The scheduler removes each message before running its handler.
+[ReactiveExample](Examples/ReactiveExample.lean) declares a counter interface and a reactive implementation.
 
 ```lean
-def demo : Int × Int × Nat := runST fun _ => do
-  let counters ← Counters.new
-  counters.ca.enqueue .increase
-  let executed ← counters.ca.run 5
-  return (← counters.ca.value, ← counters.cb.value, executed)
+interface Counter where
+  value : Request Int
+  increase : Request Unit
+  decrease : Request Unit
+  tick : Action
 
-#eval demo -- (1, -1, 5)
+reactive LinkedCounter (env : Console) (friend : Ref Counter) implements Counter where
+  count : Int := 0
+
+  value : Request Int := pure count
+
+  increase : Request Unit := do
+    count := count + 1
+    env.println s!"increase: count = {count}"
+    sync friend.decrease
+    async friend.tick
+
+  decrease : Request Unit := do
+    count := count - 1
+    env.println s!"decrease: count = {count}"
+
+  tick : Action := do
+    sync self.increase
 ```
 
-The run executes five messages, then returns with the next message still
-pending. Either handle runs the same shared FIFO queue. `run 0` executes
-nothing; an empty queue stops early. Each run terminates for safe, total Lean
-handlers, while asynchronous feedback can continue across arbitrarily many
-runs. This does not prove eventual idleness, fairness under an external driver,
-or real-time deadlines.
+The root declares both instances before resolving either reference. A request runs synchronously and returns a typed result. An action is queued and executed later. The host runner executes startup and then drains up to the supplied number of queued actions.
 
-Network declarations validate names, allocate independent mutable state for
-each object, and resolve all explicit constructor references before returning
-handles. This supports forward and circular references without mutable
-initialization placeholders. This
-first version supports homogeneous networks, zero or more explicitly declared same-type references,
-typed method arguments, and one initial-state expression per class. It has no
-timers, deadlines, interrupts, heterogeneous object interfaces, or automatic
-forever-running driver. The list queue is unbounded and enqueue is linear in
-queue length; this is a semantic prototype rather than an embedded runtime.
-Handler bodies are ordinary Lean, so this is an embedded DSL rather than a
-restricted standalone language.
+```lean
+interface Startup where
+  run : Request Unit
 
-Validation:
+reactive CounterRoot (env : Console) implements Startup where
+  ca := LinkedCounter env cb
+  cb := LinkedCounter env ca
+
+  run : Request Unit := do
+    env.println "root -- start"
+    sync ca.increase
+    env.println "root -- done"
+
+system Counters (env : Console) where
+  root := CounterRoot env
+```
+
+The example supplies `Console.capture` and prints the captured lines from the host. The counter calls the environment inside its own handlers. Startup executes one increase synchronously, then the host drains four queued actions. The final counts are `1` and `-1`, with one message still pending.
+
+[AmountCounter](Examples/AmountCounter.lean) demonstrates typed request arguments and action payloads. [PointExample](Examples/PointExample.lean) wires a point and counters into one heterogeneous system.
+
+## Execution and analysis
+
+A `system` declaration generates an ordinary Lean namespace containing its state type, typed messages, startup and dispatch functions, bounded runner, and static model. The model lists concrete objects, constructor links, methods, and explicit synchronous and asynchronous edges. `Model.resources` follows synchronous edges and conservatively includes the states of the reachable objects. Synchronous call cycles and recursive object instantiation are compiler errors. Circular links and asynchronous feedback are supported.
+
+The reference runner uses pure Lean state and a FIFO queue. Its trace records handler entry and return, environment output, enqueues, and dispatches. A message ticket distinguishes separate occurrences of the same action. `CRO.dequeued_was_queued` proves that every successful dequeue takes a message that already appears in the preceding enqueue history.
+
+This version supports one interface per object definition. Interface operations take zero or more explicit arguments. Object constructor arguments are named references or values forwarded from the system. State names are reserved within their handlers. The static model covers explicit DSL calls and sends. Effect-summary soundness for arbitrary Lean helpers, parameterized interfaces, defaults, timing analysis, and a bare-metal or RTIC backend remain open.
+
+## Validation
 
 ```sh
 lake build
@@ -84,42 +78,4 @@ lake env lean Tests/Reactive.lean
 python3 Tests/check_reactive.py
 ```
 
-The checks cover deferred execution, shared friend state, bounded feedback,
-FIFO ordering, empty queues, zero-step runs, and rejection of synchronous
-cycles, unknown friends, unknown messages, missing or extra constructor
-arguments, and access to undeclared references. Multiple constructor references
-are checked using a three-object network.
-
-## Counter with an amount
-
-`Examples/AmountCounter.lean` adds a second counter class:
-
-```lean
-reactive AmountCounter (friend : AmountCounter) where
-  state : Int := 0
-  request value : Int := state
-  request decrease (amount : Int) : Int := do
-    write (← state) - amount
-    state
-  action increase (amount : Int) := do
-    write (← state) + amount
-    let _ ← sync friend.decrease amount
-    async friend (.increase amount)
-```
-
-Enqueue with `counters.ca.enqueue (.increase 7)`. One step leaves the counts
-at `(7, -7)` and queues the same amount for the friend. Direct requests use
-`sync counters.ca.decrease 3`. Negative amounts are allowed and reverse the
-arithmetic. Action arguments are stored in the typed message until execution;
-Lean checks both request arguments and message payloads. Parenthesize a message
-application after `async`, as in `async friend (.increase amount)`.
-
-## Project layout
-
-- `LeanCro/`: reusable DSL and event-dispatcher implementation.
-- `Examples/`: counter, point, and dispatcher example programs.
-- `Tests/`: behavioral checks and compiler rejection checks.
-
-`import LeanCro` loads only the library. `import Examples` loads the example
-programs. `lake build LeanCro` builds the library alone; `lake build Examples`
-builds the examples. The default `lake build` builds both and the executable.
+`import LeanCro` loads the new DSL. For older scratch examples, build the original prototype with `lake build LeanCro.Reactive` and import `LeanCro.Reactive` explicitly.
