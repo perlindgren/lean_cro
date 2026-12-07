@@ -82,3 +82,42 @@ example :
     let store := (Triangle.run 0).2.store
     (store.root__a__count, store.root__b__count, store.root__c__count) = (0, 1, 1) := by
   native_decide
+
+reactive InlineRoot implements Startup where
+  count : Int := 0
+  seen : Int := 0
+
+  run : Request Unit := do
+    let mut localValue : Int := 3
+    let _ ← after 2 Action (snapshot : Int := localValue) do
+      count := count + snapshot
+      async Action (result : Int := count) do
+        seen := result
+      count := count + 1
+    localValue := 10
+    count := localValue
+    async Action do
+      seen := count
+
+system InlineSystem where
+  root := InlineRoot
+
+-- Immediate actions run at the current time. Delayed actions keep the captured
+-- payload, read live object state, and may themselves enqueue an inline action.
+private def immediate := (InlineSystem.run 10).2
+private def afterDelay :=
+  let finish : Execution InlineSystem.Store InlineSystem.Message Nat := do
+    advanceTo 2
+    drain InlineSystem.dispatch 10
+  (finish.run immediate).2
+
+example : (immediate.store.root__count, immediate.store.root__seen, immediate.pendingCount) =
+    (10, 10, 1) := by native_decide
+
+example : (afterDelay.store.root__count, afterDelay.store.root__seen, afterDelay.pendingCount) =
+    (14, 13, 0) := by native_decide
+
+example : InlineSystem.model.calls =
+    [⟨⟨"root", "run"⟩, ⟨"root", "run.action1"⟩, .async⟩,
+      ⟨⟨"root", "run"⟩, ⟨"root", "run.action2"⟩, .async⟩,
+      ⟨⟨"root", "run.action1"⟩, ⟨"root", "run.action1.action1"⟩, .async⟩] := by decide

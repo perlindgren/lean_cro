@@ -2,3 +2,4 @@
 import Examples.ReactiveExample
 import Examples.AmountCounter
 import Examples.PointExample
+import Examples.Reflex

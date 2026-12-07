@@ -58,6 +58,23 @@ cases = {
         "  run : Request Unit := do async a.increase 1\n",
         "async requires an action",
     ),
+    "implicit local capture": (
+        "reactive Bad implements Startup where\n"
+        "  run : Request Unit := do\n"
+        "    let localValue : Nat := 7\n"
+        "    async Action do\n"
+        "      let _ : Nat := localValue\n"
+        "      pure ()\n",
+        "unknown identifier `localvalue`",
+    ),
+    "wrong inline action capture type": (
+        "reactive Bad implements Startup where\n"
+        "  run : Request Unit := do\n"
+        '    async Action (payload : Nat := "wrong") do\n'
+        "      let _ : Nat := payload\n"
+        "      pure ()\n",
+        "mismatch",
+    ),
     "missing interface operation": (
         "reactive Bad implements Startup where\n"
         "  count : Int := 0\n",

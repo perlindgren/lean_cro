@@ -35,6 +35,7 @@ structure Model where
   methods : List MethodInfo
   calls : List Call
   startup : Method
+  inputs : List (String × Method) := []
   deriving Repr
 
 private def synchronousMethods (calls : List Call) : Nat → List Method → List Method → List Method
@@ -63,17 +64,23 @@ inductive Event where
   | entered (method : Method)
   | returned (method : Method)
   | queued (ticket : Ticket)
+  | scheduled (ticket : Ticket) (release : Nat)
+  | cancelled (ticket : Ticket)
   | dispatched (ticket : Ticket)
+  | input (port : String) (atTime : Nat)
   | output (line : String)
   deriving Repr, DecidableEq
 
 structure Pending (Message : Type) where
   ticket : Ticket
   message : Message
+  release : Nat
 
 structure Machine (State Message : Type) where
   private mk ::
   store : State
+  /-- Monotonic time in microseconds. -/
+  time : Nat
   pending : List (Pending Message)
   nextId : Nat
   /-- Newest event first. Use `trace` to read in execution order. -/
@@ -81,13 +88,16 @@ structure Machine (State Message : Type) where
   private pendingWasQueued : ∀ entry ∈ pending, .queued entry.ticket ∈ history
 
 def Machine.initial (store : State) : Machine State Message :=
-  ⟨store, [], 0, [], by simp⟩
+  ⟨store, 0, [], 0, [], by simp⟩
 
 def Machine.trace (machine : Machine State Message) : List Event :=
   machine.history.reverse
 
 def Machine.pendingCount (machine : Machine State Message) : Nat :=
   machine.pending.length
+
+def Machine.nextRelease (machine : Machine State Message) : Option Nat :=
+  machine.pending.head?.map Pending.release
 
 theorem Machine.pending_was_queued (machine : Machine State Message)
     (entry : Pending Message) (pending : entry ∈ machine.pending) :
@@ -110,6 +120,16 @@ def Console.silent : Console :=
 
 abbrev Execution (State Message α : Type) := StateM (Machine State Message) α
 
+def milliseconds (amount : Nat) : Nat := amount * 1000
+
+def seconds (amount : Nat) : Nat := milliseconds (amount * 1000)
+
+def now : Execution State Message Nat :=
+  return (← get).time
+
+def advanceTo (time : Nat) : Execution State Message Unit :=
+  modify fun machine => { machine with time := max machine.time time }
+
 def readField (field : State → α) : Execution State Message α :=
   return field (← get).store
 
@@ -122,8 +142,12 @@ private def Machine.record (machine : Machine State Message) (event : Event) : M
     pendingWasQueued := fun entry member => List.mem_cons_of_mem _ (machine.pendingWasQueued entry member) }
 
 instance : MonadLift ConsoleCommand (Execution State Message) where
-  monadLift command := fun machine =>
-    (command.result, command.lines.foldl (fun machine line => machine.record (.output line)) machine)
+  monadLift command := fun machine => (command.result, {
+    machine with
+    history := (command.lines.map Event.output).reverse ++ machine.history
+    pendingWasQueued := fun entry member =>
+      List.mem_append_right _ (machine.pendingWasQueued entry member)
+  })
 
 def observe (method : Method) (handler : Execution State Message α) : Execution State Message α := do
   modify (·.record (.entered method))
@@ -131,28 +155,80 @@ def observe (method : Method) (handler : Execution State Message α) : Execution
   modify (·.record (.returned method))
   return result
 
-def enqueue (target : Method) (message : Message) : Execution State Message Unit := fun machine => Id.run do
+def receiveInput (port : String) (handler : Execution State Message Unit) :
+    Execution State Message Unit := do
+  modify fun machine => machine.record (.input port machine.time)
+  handler
+
+private def insertPending (item : Pending Message) : List (Pending Message) → List (Pending Message)
+  | [] => [item]
+  | head :: rest =>
+    if item.release < head.release then item :: head :: rest else head :: insertPending item rest
+
+private theorem mem_insertPending (item candidate : Pending Message) (pending : List (Pending Message)) :
+    candidate ∈ insertPending item pending ↔ candidate = item ∨ candidate ∈ pending := by
+  induction pending with
+  | nil => simp [insertPending]
+  | cons head rest ih =>
+    simp only [insertPending]
+    split <;> simp [ih, or_left_comm]
+
+private def enqueueWithDelay (delay : Nat) (target : Method) (message : Message) :
+    Execution State Message Ticket := fun machine => Id.run do
   let ticket : Ticket := ⟨machine.nextId, target⟩
-  let entry : Pending Message := ⟨ticket, message⟩
-  return ((), {
+  let release := machine.time + delay
+  let entry : Pending Message := ⟨ticket, message, release⟩
+  return (ticket, {
     machine with
-    pending := machine.pending ++ [entry]
+    pending := insertPending entry machine.pending
     nextId := machine.nextId + 1
     history := .queued ticket :: machine.history
     pendingWasQueued := by
       intro candidate member
-      rcases List.mem_append.mp member with member | member
-      · exact List.mem_cons_of_mem _ (machine.pendingWasQueued candidate member)
-      · have : candidate = entry := by simpa using member
-        subst candidate
+      rcases (mem_insertPending entry candidate machine.pending).mp member with eq | member
+      · subst candidate
         exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (machine.pendingWasQueued candidate member)
   })
 
-/-- An item is removed and recorded as dispatched before its handler runs. -/
+def enqueue (target : Method) (message : Message) : Execution State Message Unit := do
+  let _ ← enqueueWithDelay 0 target message
+  pure ()
+
+def schedule (delay : Nat) (target : Method) (message : Message) : Execution State Message Ticket := do
+  let ticket ← enqueueWithDelay delay target message
+  modify fun machine => machine.record (.scheduled ticket (machine.time + delay))
+  return ticket
+
+private def Machine.cancel (machine : Machine State Message) (ticket : Ticket) :
+    Machine State Message :=
+  if machine.pending.any (fun entry => entry.ticket == ticket) then
+    { machine with
+      pending := machine.pending.filter (fun entry => entry.ticket != ticket)
+      pendingWasQueued := fun entry member => machine.pendingWasQueued entry (List.mem_filter.mp member).1
+    }.record (.cancelled ticket)
+  else machine
+
+/-- Cancel a pending occurrence. A dispatched or already cancelled ticket has no effect. -/
+def abort (ticket : Ticket) : Execution State Message Unit :=
+  fun machine => ((), machine.cancel ticket)
+
+theorem aborted_not_pending (machine : Machine State Message) (ticket : Ticket) (entry : Pending Message)
+    (member : entry ∈ ((abort ticket).run machine).2.pending) : entry.ticket ≠ ticket := by
+  intro same
+  change entry ∈ (machine.cancel ticket).pending at member
+  unfold Machine.cancel at member
+  split at member
+  · have retained := (List.mem_filter.mp member).2
+    simp [same] at retained
+  · rename_i missing
+    exact missing (List.any_eq_true.mpr ⟨entry, member, by simp [same]⟩)
+
+/-- Remove the earliest released occurrence before its handler runs. Ties are FIFO. -/
 def dequeue : Execution State Message (Option (Pending Message)) := fun machine =>
   match same : machine.pending with
   | [] => (none, machine)
-  | entry :: rest => (some entry, {
+  | entry :: rest => if entry.release ≤ machine.time then (some entry, {
       machine with
       pending := rest
       history := .dispatched entry.ticket :: machine.history
@@ -162,7 +238,7 @@ def dequeue : Execution State Message (Option (Pending Message)) := fun machine 
         apply machine.pendingWasQueued
         rw [same]
         exact List.mem_cons_of_mem _ member
-    })
+    }) else (none, machine)
 
 theorem dequeued_was_queued (machine : Machine State Message) (entry : Pending Message)
     (found : (dequeue.run machine).1 = some entry) :
@@ -172,10 +248,12 @@ theorem dequeued_was_queued (machine : Machine State Message) (entry : Pending M
   split at found
   · contradiction
   · rename_i head tail same
-    have eq : head = entry := Option.some.inj found
-    subst entry
-    rw [same]
-    exact List.mem_cons_self
+    split at found
+    · have eq : head = entry := Option.some.inj found
+      subst entry
+      rw [same]
+      exact List.mem_cons_self
+    · contradiction
 
 def step (dispatch : Message → Execution State Message Unit) : Execution State Message Bool := do
   match ← dequeue with
@@ -183,6 +261,45 @@ def step (dispatch : Message → Execution State Message Unit) : Execution State
   | some entry =>
     dispatch entry.message
     return true
+
+/-- A released queue head is dispatched without advancing the clock before the handler. -/
+theorem step_ready (dispatch : Message → Execution State Message Unit)
+    (machine : Machine State Message) (entry : Pending Message) (rest : List (Pending Message))
+    (pending : machine.pending = entry :: rest) (ready : entry.release ≤ machine.time) :
+    ∃ beforeHandler : Machine State Message,
+      (step dispatch).run machine = (true, ((dispatch entry.message).run beforeHandler).2) ∧
+      beforeHandler.time = machine.time := by
+  have outcome : (dequeue.run machine).1 = some entry ∧ (dequeue.run machine).2.time = machine.time := by
+    unfold StateT.run dequeue
+    split
+    · simp_all
+    · rename_i head tail current
+      obtain ⟨sameHead, sameTail⟩ := List.cons.inj (current.symm.trans pending)
+      subst head tail
+      simp [ready]
+  cases pop : dequeue.run machine with
+  | mk item next =>
+    rw [pop] at outcome
+    have same : item = some entry := outcome.1
+    subst item
+    refine ⟨next, ?_, outcome.2⟩
+    simp [step, pop]
+    rfl
+
+theorem step_before_release (dispatch : Message → Execution State Message Unit)
+    (machine : Machine State Message) (entry : Pending Message) (rest : List (Pending Message))
+    (pending : machine.pending = entry :: rest) (waiting : machine.time < entry.release) :
+    (step dispatch).run machine = (false, machine) := by
+  have pop : dequeue.run machine = (none, machine) := by
+    unfold StateT.run dequeue
+    split
+    · simp_all
+    · rename_i head tail current
+      obtain ⟨sameHead, sameTail⟩ := List.cons.inj (current.symm.trans pending)
+      subst head tail
+      simp [Nat.not_le.mpr waiting]
+  simp [step, pop]
+  rfl
 
 def drain (dispatch : Message → Execution State Message Unit) :
     Nat → Execution State Message Nat

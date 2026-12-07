@@ -1,6 +1,6 @@
 name = "lean_cro"
 version = "0.1.0"
-defaultTargets = ["lean_cro", "Examples"]
+defaultTargets = ["lean_cro", "Examples", "reflex"]
 
 [[lean_lib]]
 name = "LeanCro"
@@ -16,3 +16,7 @@ root = "Main"
 name = "lean-fmt"
 git = "https://github.com/jcreinhold/lean-fmt"
 rev = "v4.36.0"
+
+[[lean_exe]]
+name = "reflex"
+root = "Examples.ReflexMain"

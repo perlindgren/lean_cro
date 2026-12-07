@@ -14,14 +14,23 @@ declare_syntax_cat croMember
 syntax ident croBinder* " : " term " := " term : croMember
 syntax ident " := " ident many(colGt ident) : croMember
 
+declare_syntax_cat croInput
+syntax "input " ident " := " ident : croInput
+
 syntax (name := croInterface) "interface " ident " where " many1Indent(ppLine croSignature) : command
 syntax (name := croReactive) "reactive " ident croBinder* " implements " ident
   " where " many1Indent(ppLine croMember) : command
 syntax (name := croSystem) "system " ident croBinder* " where " "root " " := " ident
-  many(colGt ident) : command
+  many(colGt ident) (ppLine croInput)* : command
 
 syntax (name := croSync) "sync " term : term
 syntax (name := croAsync) "async " term : term
+syntax (name := croAfter) "after " term:max term : term
+
+declare_syntax_cat croCapture
+syntax "(" ident " : " term " := " term ")" : croCapture
+syntax (name := croInlineAsync) (priority := high) "async " &"Action " croCapture* " do " doSeq : term
+syntax (name := croInlineAfter) (priority := high) "after " term:max &"Action " croCapture* " do " doSeq : term
 
 private abbrev Binder := Ident × Term
 
@@ -260,6 +269,10 @@ private structure Compilation where
   operations : Array Operation
   inputs : Array Binder
 
+private structure InputBinding where
+  port : Ident
+  operation : Nat
+
 private def localIdent (stem : String) (index : Nat) : Ident :=
   mkIdent (Name.mkSimple (stem ++ toString index))
 
@@ -312,31 +325,105 @@ private def resolveCall (model : Compilation) (owner : Nat) (call : Syntax) :
 
 private abbrev Edges := Array (Nat × CallKind)
 
-private partial def compileBody (model : Compilation) (owner : Nat) (stx : Syntax) :
-    StateT Edges CommandElabM Syntax := do
-  let object := model.objects[owner]!.declaration
-  if stx.getKind == ``croSync || stx.getKind == ``croAsync then
-    let (index, arguments) ← resolveCall model owner stx[1]
+private structure Lowering where
+  operations : Array Operation
+  edges : Edges := #[]
+  nextAction : Nat := 1
+
+private structure InlineAction where
+  captures : Array (Binder × Term)
+  body : Term
+  delay : Option Term
+
+private def parseInline (stx : Syntax) : CommandElabM InlineAction := do
+  let (captures, body, delay) ← match stx with
+    | `(term| async Action $captures:croCapture* do $body:doSeq) => pure (captures, body, none)
+    | `(term| after $delay:term Action $captures:croCapture* do $body:doSeq) =>
+      pure (captures, body, some delay)
+    | _ => throwErrorAt stx "expected an inline Action followed by a do block"
+  let captures ← captures.mapM fun capture => do
+    let `(croCapture| ($name:ident : $type:term := $value:term)) := capture
+      | throwErrorAt capture "expected a typed capture with a value"
+    return ((name, type), value)
+  return { captures, body := ← `(do $body:doSeq), delay }
+
+private def resolveInput (model : Compilation) (binding : TSyntax `croInput) :
+    CommandElabM InputBinding := do
+  let `(croInput| input $port:ident := $target:ident) := binding
+    | throwErrorAt binding "expected an input binding"
+  let .str object method := target.getId
+    | throwErrorAt target "expected a static path to a request"
+  let some owner := model.objects.findIdx? (fun candidate => candidate.declaration.path == object)
+    | throwErrorAt target "unknown input object '{object}'"
+  let some operation := model.operations.findIdx? (fun operation =>
+      operation.owner == owner && operation.signature.name.getId == Name.mkSimple method)
+    | throwErrorAt target "unknown input request '{method}'"
+  let signature := model.operations[operation]!.signature
+  if signature.kind != .sync || !signature.arguments.isEmpty then
+    throwErrorAt target "an input must bind to a parameterless Unit request"
+  return { port, operation }
+
+private def compileSend (model : Compilation) (index : Nat) (target : Operation)
+    (arguments : Array Term) (delay : Option Term) : CommandElabM Syntax := do
+  let message := mkIdent (`Message ++ (localIdent "action_" index).getId)
+  let method ← methodTerm model target
+  let send ← match delay with
+    | some delay => `(CRO.schedule $delay $method ($message $arguments*))
+    | none => `(CRO.enqueue $method ($message $arguments*))
+  return send.raw
+
+private partial def compileBody (model : Compilation) (source : Operation) (stx : Syntax) :
+    StateT Lowering CommandElabM Syntax := do
+  let object := model.objects[source.owner]!.declaration
+  let delayed := stx.getKind == ``croAfter
+  if stx.getKind == ``croInlineAsync || stx.getKind == ``croInlineAfter then
+    let action ← parseInline stx
+    let binders := action.captures.map Prod.fst
+    distinct (object.template.parameters.map Prod.fst ++ object.template.fields.map Field.name ++
+      object.template.children.map InstanceDecl.name ++ #[mkIdent `self] ++ binders.map Prod.fst)
+    let lowering ← get
+    let index := lowering.operations.size
+    let name := mkIdentFrom stx (source.signature.name.getId ++
+      (localIdent "action" lowering.nextAction).getId)
+    if lowering.operations.any (fun operation =>
+        operation.owner == source.owner && operation.signature.name.getId == name.getId) then
+      throwErrorAt stx "local Action name '{name.getId}' conflicts with a declared operation"
+    let result : Term := ⟨(mkIdent ``Unit).raw⟩
+    let target : Operation := {
+      owner := source.owner
+      signature := { name, arguments := binders.map Prod.snd, result, kind := .async }
+      handler := { name, binders, result, body := action.body }
+    }
+    set { lowering with
+      operations := lowering.operations.push target
+      edges := lowering.edges.push (index, .async)
+      nextAction := lowering.nextAction + 1 }
+    let delay ← action.delay.mapM fun delay => return (⟨← compileBody model source delay.raw⟩ : Term)
+    let arguments ← action.captures.mapM fun (_, value) =>
+      return (⟨← compileBody model source value.raw⟩ : Term)
+    compileSend model index target arguments delay
+  else if stx.getKind == ``croSync || stx.getKind == ``croAsync || delayed then
+    let (index, arguments) ← resolveCall model source.owner stx[if delayed then 2 else 1]
     let kind := if stx.getKind == ``croSync then CallKind.sync else CallKind.async
     let target := model.operations[index]!
     unless kind == target.signature.kind do
-      throwErrorAt stx "sync requires a Request and async requires an Action"
-    modify (·.push (index, kind))
-    let arguments ← arguments.mapM fun arg => return (⟨← compileBody model owner arg.raw⟩ : Term)
+      throwErrorAt stx "sync requires a Request and async requires an Action (after also requires an Action)"
+    modify fun lowering => { lowering with edges := lowering.edges.push (index, kind) }
+    let arguments ← arguments.mapM fun arg => return (⟨← compileBody model source arg.raw⟩ : Term)
     match kind with
     | .sync =>
       let inputs := model.inputs.mapIdx (fun i _ => (⟨(localIdent "cro_input_" i).raw⟩ : Term))
       return (← `($(localIdent "cro_handler_" index) $inputs* $arguments*) : Term).raw
     | .async =>
-      let message := mkIdent (`Message ++ (localIdent "action_" index).getId)
-      let method ← methodTerm model target
-      return (← `(CRO.enqueue $method ($message $arguments*)) : Term).raw
+      let delay ← if delayed then pure (some (⟨← compileBody model source stx[1]⟩ : Term))
+        else pure none
+      compileSend model index target arguments delay
   else if let some field := object.template.fields.find? (fun field =>
       stx.getKind == ``Lean.Parser.Term.doReassign &&
         stx[0][0][0].isIdent && stx[0][0][0].getId == field.name.getId) then
     let fieldName := storeField object.path field.name.getId
     let update ← `(Lean.Parser.Term.structInstLVal| $fieldName:ident)
-    let value : Term := ⟨← compileBody model owner stx[0][4]⟩
+    let value : Term := ⟨← compileBody model source stx[0][4]⟩
     return (← `(doElem| do
       let nextValue ← pure $value
       CRO.updateStore (fun store => { store with $update := nextValue })) : TSyntax `doElem).raw
@@ -346,7 +433,7 @@ private partial def compileBody (model : Compilation) (owner : Nat) (stx : Synta
     return (← `((← CRO.readField $projection)) : Term).raw
   else
     match stx with
-    | .node info kind args => return .node info kind (← args.mapM (compileBody model owner))
+    | .node info kind args => return .node info kind (← args.mapM (compileBody model source))
     | other => return other
 
 private def orderOperations (model : Compilation) (edges : Array Edges) :
@@ -447,7 +534,20 @@ private def compileScheduler (model : Compilation) (startup : Nat)
       startupAndDrain.run ($(mkIdent `initial) $inputTerms*))
   return #[dispatch, start, run]
 
-private def compileModel (model : Compilation) (startup : Nat) (edges : Array Edges) :
+private def compileInputs (bindings : Array InputBinding)
+    (parameters : Array (TSyntax ``Lean.Parser.Term.bracketedBinderF)) (inputTerms : Array Term) :
+    CommandElabM (Array Command) :=
+  bindings.mapM fun binding => do
+    let name : Ident := binding.port
+    let port := stringTerm binding.port.getId.toString
+    let handler := localIdent "cro_handler_" binding.operation
+    `(command|
+      def $name:ident $parameters:bracketedBinder* :
+          CRO.Execution $(mkIdent `Store) $(mkIdent `Message) Unit :=
+        CRO.receiveInput $port ($handler $inputTerms*))
+
+private def compileModel (model : Compilation) (startup : Nat) (edges : Array Edges)
+    (bindings : Array InputBinding) :
     CommandElabM Command := do
   let objects ← model.objects.mapM fun object => do
     let path := stringTerm object.declaration.path.toString
@@ -473,11 +573,15 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
       let mode ← if kind == .sync then `(CRO.CallKind.sync) else `(CRO.CallKind.async)
       calls := calls.push (← `((⟨$entry, $destination, $mode⟩ : CRO.Call)))
   let entry ← methodTerm model model.operations[startup]!
-  `(command| def $(mkIdent `model) : CRO.Model := ⟨[$objects,*], [$methods,*], [$calls,*], $entry⟩)
+  let inputs ← bindings.mapM fun binding => do
+    let method ← methodTerm model model.operations[binding.operation]!
+    `(($(stringTerm binding.port.getId.toString), $method))
+  `(command| def $(mkIdent `model) : CRO.Model :=
+    ⟨[$objects,*], [$methods,*], [$calls,*], $entry, [$inputs,*]⟩)
 
 @[command_elab croSystem] private def elabSystem : CommandElab := fun declaration => do
   let `(command| system $name:ident $params:croBinder* where root :=
-      $implementation:ident $arguments:ident*) := declaration
+      $implementation:ident $arguments:ident* $ports:croInput*) := declaration
     | throwUnsupportedSyntax
   let inputs ← params.mapM parseBinder
   distinct (inputs.map Prod.fst)
@@ -497,6 +601,10 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
         | throwErrorAt name "internal error: missing operation '{signature.name.getId}'"
       operations := operations.push { owner, signature, handler }
   let model : Compilation := { objects, operations, inputs }
+  let bindings ← ports.mapM (resolveInput model)
+  distinct (bindings.map InputBinding.port ++
+    #[mkIdent `initial, mkIdent `start, mkIdent `run, mkIdent `dispatch, mkIdent `model,
+      mkIdent `Store, mkIdent `Message])
   let some startup := operations.findIdx? (fun operation =>
       operation.owner == 0 && operation.signature.name.getId == `run &&
       operation.signature.kind == .sync && operation.signature.arguments.isEmpty)
@@ -505,12 +613,17 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
   let inputTerms := inputs.mapIdx fun i _ => (⟨(localIdent "cro_input_" i).raw⟩ : Term)
   let mut bodies := #[]
   let mut edges := #[]
-  for operation in operations do
+  let mut cursor := 0
+  while cursor < operations.size do
+    let operation := operations[cursor]!
     let expression ← `(doElem| $(operation.handler.body):term)
     let body ← `(do $expression:doElem)
-    let (body, calls) ← (compileBody model operation.owner body.raw).run #[]
+    let (body, lowered) ← (compileBody model operation body.raw).run { operations }
+    operations := lowered.operations
     bodies := bodies.push (⟨body⟩ : Term)
-    edges := edges.push calls
+    edges := edges.push lowered.edges
+    cursor := cursor + 1
+  let model := { model with operations }
   let order ← orderOperations model edges
   let #[store, initial] ← compileStore model inputBinders
     | throwError "internal error: could not generate system storage"
@@ -518,7 +631,8 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
   for index in order do
     commands := commands ++ (← compileOperation model index bodies[index]! inputBinders inputTerms)
   commands := commands ++ (← compileScheduler model startup inputBinders inputTerms)
-  commands := commands.push (← compileModel model startup edges)
+  commands := commands ++ (← compileInputs bindings inputBinders inputTerms)
+  commands := commands.push (← compileModel model startup edges bindings)
   commands := commands.push (← `(command| end $name))
   elabCommand (mkNullNode (commands.map TSyntax.raw))
 
