@@ -5,7 +5,7 @@ open Lean Elab Command
 namespace CRO
 
 declare_syntax_cat croBinder
-syntax "(" ident " : " term ")" : croBinder
+syntax ppHardSpace "(" ident " : " term ")" : croBinder
 
 declare_syntax_cat croSignature
 syntax ident " : " term : croSignature
@@ -20,17 +20,19 @@ syntax "input " ident " := " ident : croInput
 syntax (name := croInterface) "interface " ident " where " many1Indent(ppLine croSignature) : command
 syntax (name := croReactive) "reactive " ident croBinder* " implements " ident
   " where " many1Indent(ppLine croMember) : command
-syntax (name := croSystem) "system " ident croBinder* " where " "root " " := " ident
-  many(colGt ident) (ppLine croInput)* : command
+syntax (name := croSystem) "system " ident croBinder* " where"
+  ppLine "root " " := " ident many(colGt ident) (ppLine croInput)* : command
 
 syntax (name := croSync) "sync " term : term
 syntax (name := croAsync) "async " term : term
 syntax (name := croAfter) "after " term:max term : term
 
 declare_syntax_cat croCapture
-syntax "(" ident " : " term " := " term ")" : croCapture
-syntax (name := croInlineAsync) (priority := high) "async " &"Action " croCapture* " do " doSeq : term
-syntax (name := croInlineAfter) (priority := high) "after " term:max &"Action " croCapture* " do " doSeq : term
+syntax ppHardSpace "(" ident " : " term " := " term ")" : croCapture
+syntax (name := croInlineAsync) (priority := high)
+  ppAllowUngrouped "async " &"Action " croCapture* " do " doSeq : term
+syntax (name := croInlineAfter) (priority := high)
+  ppAllowUngrouped "after " term:max &"Action " croCapture* " do " doSeq : term
 
 private abbrev Binder := Ident × Term
 
@@ -87,6 +89,44 @@ private initialize templates : SimplePersistentEnvExtension (Name × Syntax) (Na
         (fun state (name, declaration) => state.insert name declaration) state) {}
   }
 
+-- Lean's standard hover and definition requests can use these private anchors
+-- before a reactive template has been instantiated by any system.
+private initialize editorAnchors : SimplePersistentEnvExtension (Name × Name) (NameMap Name) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun state (key, name) => state.insert key name
+    addImportedFn := fun entries =>
+      entries.foldl (fun state entries => entries.foldl
+        (fun state (key, name) => state.insert key name) state) {}
+  }
+
+private def interfaceKey (name : Name) : Name := .str `interfaces name.toString
+
+private def templateKey (name : Name) : Name := .str `templates name.toString
+
+private def addEditorAnchor (key : Name) (token : Ident) (documentation : String) : CommandElabM Unit := do
+  let name := mkPrivateName (← getEnv) (`CRO.Editor ++ key)
+  liftTermElabM <| Lean.addDecl (.defnDecl {
+    name, levelParams := [], type := mkConst ``Unit, value := mkConst ``Unit.unit
+    hints := .abbrev, safety := .safe
+  })
+  addDeclarationRangesFromSyntax name token.raw
+  addDocStringCore name documentation
+  modifyEnv (editorAnchors.addEntry · (key, name))
+
+private def addEditorInfo (stx : Syntax) (key : Name) : CommandElabM Unit := do
+  if let some name := (editorAnchors.getState (← getEnv)).find? key then
+    pushInfoLeaf (.ofDocElabInfo { elaborator := .anonymous, stx, name, kind := .command })
+
+private def displayTerm (term : Term) : String :=
+  (term.raw.reprint.getD "").trimAscii.toString
+
+private def operationDoc (owner : Name) (signature : Signature) : String :=
+  let arguments := signature.arguments.toList.map displayTerm
+  let result := if signature.kind == .sync then "Request " ++ displayTerm signature.result else "Action"
+  let kind := if signature.kind == .sync then "Synchronous request" else "Asynchronous action"
+  let type := String.intercalate " → " (arguments ++ [result])
+  s!"{kind} on `{owner}`.\n\n```lean\n{signature.name.getId} : {type}\n```"
+
 private partial def lookup (entries : NameMap α) (scope name : Name) : Option (Name × α) :=
   match entries.find? (scope ++ name) with
   | some value => some (scope ++ name, value)
@@ -96,6 +136,11 @@ private def parseBinder (binder : TSyntax `croBinder) : CommandElabM Binder := d
   let `(croBinder| ($name : $type)) := binder
     | throwErrorAt binder "expected a typed parameter"
   return (name, type)
+
+private def referenceInterface (type : Term) : Option Ident := do
+  guard (type.raw.getKind == ``Lean.Parser.Term.app && type.raw[0].isIdent &&
+    type.raw[0].getId == `Ref && type.raw[1].getArgs.size == 1 && type.raw[1][0].isIdent)
+  return ⟨type.raw[1][0]⟩
 
 private def distinct (names : Array Ident) : CommandElabM Unit := do
   let mut seen : NameSet := {}
@@ -166,6 +211,32 @@ private def parseTemplate (declaration : Syntax) (scope : Name)
     distinct (parameters.map Prod.fst ++ fields.map Field.name ++ handler.binders.map Prod.fst)
   return { parameters, interfaceName, fields, handlers, children }
 
+private def callTarget (call : Syntax) : Syntax :=
+  if call.getKind == ``Lean.Parser.Term.app then call[0] else call
+
+private partial def addHandlerInfo (owner scope : Name) (template : Template) (stx : Syntax) :
+    CommandElabM Unit := do
+  let target :=
+    if stx.getKind == ``croSync || stx.getKind == ``croAsync then some (callTarget stx[1])
+    else if stx.getKind == ``croAfter then some (callTarget stx[2])
+    else none
+  if let some target := target then
+    if let .str (.str .anonymous receiver) method := target.getId then
+      let env ← getEnv
+      let receiver := Name.mkSimple receiver
+      let method := Name.mkSimple method
+      if receiver == `self then
+        addEditorInfo target (templateKey owner ++ method)
+      else if let some (_, type) := template.parameters.find? (fun p => p.1.getId == receiver) then
+        if let some iface := referenceInterface type then
+          if let some (name, _) := lookup (interfaces.getState env) scope iface.getId then
+            addEditorInfo target (interfaceKey name ++ method)
+      else if let some child := template.children.find? (fun child => child.name.getId == receiver) then
+        if let some (implementation, _) := lookup (templates.getState env) scope child.implementation.getId then
+          addEditorInfo target (templateKey implementation ++ method)
+  for child in stx.getArgs do
+    addHandlerInfo owner scope template child
+
 @[command_elab croInterface] private def elabInterface : CommandElab := fun declaration => do
   let `(command| interface $name:ident where $members:croSignature*) := declaration
     | throwUnsupportedSyntax
@@ -174,10 +245,13 @@ private def parseTemplate (declaration : Syntax) (scope : Name)
   let fullName := (← getCurrNamespace) ++ name.getId
   if (interfaces.getState (← getEnv)).contains fullName then
     throwErrorAt name "interface '{fullName}' is already defined"
+  addEditorAnchor (interfaceKey fullName) name s!"CRO interface `{fullName}`."
+  for entry in entries do
+    addEditorAnchor (interfaceKey fullName ++ entry.name.getId) entry.name (operationDoc fullName entry)
   modifyEnv (interfaces.addEntry · (fullName, members.map TSyntax.raw))
 
 @[command_elab croReactive] private def elabReactive : CommandElab := fun declaration => do
-  let `(command| reactive $name:ident $_:croBinder* implements $_:ident
+  let `(command| reactive $name:ident $_:croBinder* implements $iface:ident
       where $_:croMember*) := declaration
     | throwUnsupportedSyntax
   let scope ← getCurrNamespace
@@ -185,8 +259,27 @@ private def parseTemplate (declaration : Syntax) (scope : Name)
   let env ← getEnv
   if (templates.getState env).contains fullName then
     throwErrorAt name "reactive definition '{fullName}' is already defined"
-  let _ ← parseTemplate declaration scope (interfaces.getState env)
+  let known := interfaces.getState env
+  let template ← parseTemplate declaration scope known
+  let key := templateKey fullName
+  addEditorAnchor key name
+    s!"CRO reactive definition `{fullName}` implementing `{template.interfaceName}`."
+  let entries ← parseInterface ((known.find? template.interfaceName).getD #[])
+  for handler in template.handlers do
+    if let some entry := entries.find? (fun entry => entry.name.getId == handler.name.getId) then
+      addEditorAnchor (key ++ handler.name.getId) handler.name (operationDoc fullName entry)
+      addEditorInfo handler.name.raw (interfaceKey template.interfaceName ++ entry.name.getId)
   modifyEnv (templates.addEntry · (fullName, declaration))
+  addEditorInfo iface.raw (interfaceKey template.interfaceName)
+  for (_, type) in template.parameters do
+    if let some ref := referenceInterface type then
+      if let some (name, _) := lookup known scope ref.getId then
+        addEditorInfo ref.raw (interfaceKey name)
+  for child in template.children do
+    if let some (implementation, _) := lookup (templates.getState (← getEnv)) scope child.implementation.getId then
+      addEditorInfo child.implementation.raw (templateKey implementation)
+  for handler in template.handlers do
+    addHandlerInfo fullName scope template handler.body.raw
 
 private structure ObjectDecl where
   path : Name
@@ -217,11 +310,6 @@ private inductive Binding where
   | reference (index : Nat)
   | input (index : Nat)
   deriving Inhabited
-
-private def referenceInterface (type : Term) : Option Ident := do
-  guard (type.raw.getKind == ``Lean.Parser.Term.app && type.raw[0].isIdent &&
-    type.raw[0].getId == `Ref && type.raw[1].getArgs.size == 1 && type.raw[1][0].isIdent)
-  return ⟨type.raw[1][0]⟩
 
 private structure Object where
   declaration : ObjectDecl
@@ -299,8 +387,9 @@ private def withInputs (object : Object) (body : Term) : CommandElabM Term := do
 
 private def resolveCall (model : Compilation) (owner : Nat) (call : Syntax) :
     CommandElabM (Nat × Array Term) := do
-  let (target, arguments) := if call.getKind == ``Lean.Parser.Term.app then
-    (call[0], call[1].getArgs.map (fun term => (⟨term⟩ : Term))) else (call, #[])
+  let target := callTarget call
+  let arguments := if call.getKind == ``Lean.Parser.Term.app then
+    call[1].getArgs.map (fun term => (⟨term⟩ : Term)) else #[]
   unless target.isIdent do
     throwErrorAt call "expected a call of the form object.operation arguments"
   let .str (.str .anonymous receiver) method := target.getId
@@ -361,6 +450,7 @@ private def resolveInput (model : Compilation) (binding : TSyntax `croInput) :
   let signature := model.operations[operation]!.signature
   if signature.kind != .sync || !signature.arguments.isEmpty then
     throwErrorAt target "an input must bind to a parameterless Unit request"
+  addEditorInfo target.raw (templateKey model.objects[owner]!.declaration.implementation ++ Name.mkSimple method)
   return { port, operation }
 
 private def compileSend (model : Compilation) (index : Nat) (target : Operation)
@@ -590,6 +680,7 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
   let scope ← getCurrNamespace
   let declarations ← collectObjects (templates.getState env) known scope `root
     { name := mkIdent `root, implementation, arguments } none [] #[]
+  addEditorInfo implementation.raw (templateKey declarations[0]!.implementation)
   let objects ← bindObjects known declarations inputs
   let mut operations := #[]
   for owner in [:objects.size] do

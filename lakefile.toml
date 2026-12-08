@@ -1,6 +1,6 @@
 name = "lean_cro"
 version = "0.1.0"
-defaultTargets = ["lean_cro", "Examples", "reflex"]
+defaultTargets = ["lean_cro", "Examples", "reflex", "after", "after-int32"]
 
 [[lean_lib]]
 name = "LeanCro"
@@ -20,3 +20,11 @@ rev = "v4.36.0"
 [[lean_exe]]
 name = "reflex"
 root = "Examples.ReflexMain"
+
+[[lean_exe]]
+name = "after"
+root = "Examples.AfterMain"
+
+[[lean_exe]]
+name = "after-int32"
+root = "Examples.AfterInt32Main"

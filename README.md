@@ -62,6 +62,12 @@ The example supplies `Console.capture` and prints the captured lines from the ho
 
 [AmountCounter](Examples/AmountCounter.lean) demonstrates typed request arguments and action payloads. [PointExample](Examples/PointExample.lean) wires a point and counters into one heterogeneous system.
 
+## Continuous counter example
+
+Run [AfterExample](Examples/AfterExample.lean) with `lake exe after`. Startup queues the first tick. Each counter then schedules its peer's tick one second later. The host waits on a monotonic clock and prints the output as each tick completes. Press Ctrl+C to stop.
+
+Run [AfterInt32Example](Examples/AfterInt32Example.lean) with `lake exe after-int32` for the same example with signed 32-bit counter state.
+
 ## Reflex reaction timer
 
 Run the interactive [Reflex example](Examples/Reflex.lean) with `lake exe reflex`. Press Return to start, wait for **Go!**, then press Return to see your reaction time. An early press cancels the round. Use EOF to exit (`Ctrl+D` in a Unix terminal).

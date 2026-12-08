@@ -313,4 +313,18 @@ def outputLines (trace : List Event) : List String :=
     | .output line => some line
     | _ => none
 
+/-- Read the buffered output and discard history, retaining enqueue records for pending messages. -/
+def Machine.takeOutput (machine : Machine State Message) : List String × Machine State Message :=
+  let keep : Event → Bool
+    | .queued ticket => machine.pending.any fun entry => entry.ticket == ticket
+    | _ => false
+  (outputLines machine.trace, {
+    machine with
+    history := machine.history.filter keep
+    pendingWasQueued := by
+      intro entry member
+      apply List.mem_filter.mpr
+      exact ⟨machine.pendingWasQueued entry member, List.any_eq_true.mpr ⟨entry, member, by simp⟩⟩
+  })
+
 end CRO
