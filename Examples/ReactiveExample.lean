@@ -2,37 +2,32 @@ import LeanCro.Static
 
 open CRO
 
-interface Startup where
+structure Startup where
   run : Request Unit
 
-interface Counter where
+structure Counter where
   value : Request Int
   increase : Request Unit
   decrease : Request Unit
   tick : Action
 
-reactive LinkedCounter (env : Console) (friend : Ref Counter) implements Counter where
+reactive LinkedCounter (env : Console) (friend : Ref Counter) : Counter where
   count : Int := 0
-
   value : Request Int := pure count
-
   increase : Request Unit := do
     count := count + 1
     env.println s!"increase: count = {count}"
     sync friend.decrease
     async friend.tick
-
   decrease : Request Unit := do
     count := count - 1
     env.println s!"decrease: count = {count}"
-
   tick : Action := do
     sync self.increase
 
-reactive CounterRoot (env : Console) implements Startup where
+reactive CounterRoot (env : Console) : Startup where
   ca := LinkedCounter env cb
   cb := LinkedCounter env ca
-
   run : Request Unit := do
     env.println "root -- start"
     sync ca.increase

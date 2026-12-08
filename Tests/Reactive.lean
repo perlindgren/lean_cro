@@ -33,11 +33,11 @@ example (machine : Machine State Message) (entry : Pending Message)
     .queued entry.ticket ∈ machine.trace :=
   dequeued_was_queued machine entry found
 
-interface Fifo where
+structure Fifo where
   run : Request Unit
   append : Nat → Action
 
-reactive FifoRoot implements Fifo where
+reactive FifoRoot : Fifo where
   values : List Nat := []
 
   run : Request Unit := do
@@ -53,11 +53,11 @@ system FifoSystem where
 example : (FifoSystem.run 10).2.store.root__values = [1, 2] := by native_decide
 example : (FifoSystem.run 10).1.2 = 2 := by native_decide
 
-interface TriangleNode where
+structure TriangleNode where
   increment : Request Unit
   visit : Request Unit
 
-reactive Node (left : Ref TriangleNode) (right : Ref TriangleNode) implements TriangleNode where
+reactive Node (left : Ref TriangleNode) (right : Ref TriangleNode) : TriangleNode where
   count : Int := 0
 
   increment : Request Unit := do
@@ -67,7 +67,7 @@ reactive Node (left : Ref TriangleNode) (right : Ref TriangleNode) implements Tr
     sync left.increment
     sync right.increment
 
-reactive TriangleRoot implements Startup where
+reactive TriangleRoot : Startup where
   a := Node b c
   b := Node a c
   c := Node a b
@@ -83,7 +83,7 @@ example :
     (store.root__a__count, store.root__b__count, store.root__c__count) = (0, 1, 1) := by
   native_decide
 
-reactive InlineRoot implements Startup where
+reactive InlineRoot : Startup where
   count : Int := 0
   seen : Int := 0
 
@@ -121,3 +121,51 @@ example : InlineSystem.model.calls =
     [⟨⟨"root", "run"⟩, ⟨"root", "run.action1"⟩, .async⟩,
       ⟨⟨"root", "run"⟩, ⟨"root", "run.action2"⟩, .async⟩,
       ⟨⟨"root", "run.action1"⟩, ⟨"root", "run.action1.action1"⟩, .async⟩] := by decide
+
+namespace ComposedInterfaces
+
+namespace API
+
+structure Reader where
+  read : Request Int
+
+structure Resettable where
+  reset : Request Unit
+
+structure Meter extends Reader, Resettable
+
+end API
+
+section
+open API
+
+reactive Sensor : Meter where
+  count : Int := 7
+  read : Request Int := pure count
+  reset : Request Unit := do
+    count := 0
+
+reactive Consumer (reader : Ref Reader) : Startup where
+  seen : Int := 0
+  run : Request Unit := do
+    let value ← sync reader.read
+    seen := value
+
+end
+
+reactive Root : Startup where
+  sensor := Sensor
+  consumer := Consumer sensor
+  run : Request Unit := do
+    sync consumer.run
+    sync sensor.reset
+
+system Meters where
+  root := Root
+
+example :
+    let store := (Meters.run 0).2.store
+    (store.root__consumer__seen, store.root__sensor__count) = (7, 0) := by
+  native_decide
+
+end ComposedInterfaces

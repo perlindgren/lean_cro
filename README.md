@@ -11,16 +11,16 @@ lake build
 lake env lean Examples/ReactiveExample.lean
 ```
 
-[ReactiveExample](Examples/ReactiveExample.lean) declares a counter interface and a reactive implementation.
+[ReactiveExample](Examples/ReactiveExample.lean) declares the counter interface as an ordinary Lean structure. The result type of `reactive … : Counter where` determines which handlers the object exposes. The body supplies each handler by name and declares local state.
 
 ```lean
-interface Counter where
+structure Counter where
   value : Request Int
   increase : Request Unit
   decrease : Request Unit
   tick : Action
 
-reactive LinkedCounter (env : Console) (friend : Ref Counter) implements Counter where
+reactive LinkedCounter (env : Console) (friend : Ref Counter) : Counter where
   count : Int := 0
 
   value : Request Int := pure count
@@ -42,10 +42,10 @@ reactive LinkedCounter (env : Console) (friend : Ref Counter) implements Counter
 The root declares both instances before resolving either reference. A request runs synchronously and returns a typed result. An action is queued and executed later. The host runner executes startup and then drains up to the supplied number of queued actions.
 
 ```lean
-interface Startup where
+structure Startup where
   run : Request Unit
 
-reactive CounterRoot (env : Console) implements Startup where
+reactive CounterRoot (env : Console) : Startup where
   ca := LinkedCounter env cb
   cb := LinkedCounter env ca
 
@@ -93,7 +93,9 @@ A `system` declaration generates an ordinary Lean namespace containing its state
 
 The reference runner uses pure Lean state and a release-time queue. Its trace records handler entry and return, environment output, input delivery, enqueues, scheduling, cancellation, and dispatch. A message ticket distinguishes separate occurrences of the same action. `CRO.dequeued_was_queued` proves that every successful dequeue takes a message that already appears in the preceding enqueue history. `CRO.aborted_not_pending` proves that cancellation removes the matching ticket from the queue.
 
-This version supports one interface per object definition. Interface operations take zero or more explicit arguments. Object constructor arguments are named references or values forwarded from the system. State names are reserved within their handlers. The static model covers explicit DSL calls and sends. Effect-summary soundness for arbitrary Lean helpers, parameterized interfaces, defaults, timing analysis, and a bare-metal or RTIC backend remain open.
+Each reactive definition names one interface structure. Use Lean's `structure … extends …` to combine interfaces or add operations. A `Ref Parent` can point to an object exposing a structure that extends `Parent`. Calls through that reference use the operations declared by `Parent` and reach the same static object and state.
+
+Interface fields end in `Request α` or `Action` and can take explicit, nondependent arguments. The elaborator reads the field types from Lean and checks the corresponding handlers. A `where` body supplies every interface operation. Object constructor arguments are named references or values forwarded from the system. State names are reserved within their handlers. The static model covers explicit DSL calls and sends. Effect-summary soundness for arbitrary Lean helpers, parameterized interfaces, handler defaults, timing analysis, and a bare-metal or RTIC backend remain open.
 
 ## Validation
 
@@ -102,6 +104,7 @@ lake build
 lake env lean Tests/Reactive.lean
 lake env lean Tests/Reflex.lean
 python3 Tests/check_reactive.py
+python3 Tests/check_editor.py
 ```
 
 `import LeanCro` loads the new DSL. For older scratch examples, build the original prototype with `lake build LeanCro.Reactive` and import `LeanCro.Reactive` explicitly.

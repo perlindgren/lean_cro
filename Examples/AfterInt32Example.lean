@@ -4,16 +4,16 @@ open CRO
 
 namespace AfterInt32Example
 
-interface Startup where
+structure Startup where
   run : Request Unit
 
-interface Counter where
+structure Counter where
   value : Request Int32
   increase : Request Unit
   decrease : Request Unit
   tick : Action
 
-reactive LinkedCounter (env : Console) (id : Nat) (friend : Ref Counter) implements Counter where
+reactive LinkedCounter (env : Console) (id : Nat) (friend : Ref Counter) : Counter where
   count : Int32 := 0
 
   value : Request Int32 := pure count
@@ -31,7 +31,7 @@ reactive LinkedCounter (env : Console) (id : Nat) (friend : Ref Counter) impleme
     sync self.increase
     sync friend.decrease
 
-reactive CounterRoot (env : Console) (first : Nat) (second : Nat) implements Startup where
+reactive CounterRoot (env : Console) (first : Nat) (second : Nat) : Startup where
   ca := LinkedCounter env first cb
   cb := LinkedCounter env second ca
 

@@ -2,13 +2,13 @@ import Examples.ReactiveExample
 
 open CRO
 
-interface AmountCounter where
+structure AmountCounter where
   value : Request Int
   increase : Int → Request Unit
   decrease : Int → Request Int
   tick : Int → Action
 
-reactive LinkedAmountCounter (friend : Ref AmountCounter) implements AmountCounter where
+reactive LinkedAmountCounter (friend : Ref AmountCounter) : AmountCounter where
   count : Int := 0
 
   value : Request Int := pure count
@@ -25,7 +25,7 @@ reactive LinkedAmountCounter (friend : Ref AmountCounter) implements AmountCount
   tick (amount : Int) : Action := do
     sync self.increase amount
 
-reactive AmountRoot (amount : Int) implements Startup where
+reactive AmountRoot (amount : Int) : Startup where
   ca := LinkedAmountCounter cb
   cb := LinkedAmountCounter ca
 

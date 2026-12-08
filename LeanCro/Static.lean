@@ -4,11 +4,14 @@ open Lean Elab Command
 
 namespace CRO
 
+/-- Signature marker for an operation that returns a result synchronously. -/
+inductive Request (α : Type u) : Type u
+
+/-- Signature marker for an asynchronous operation. -/
+inductive Action : Type
+
 declare_syntax_cat croBinder
 syntax ppHardSpace "(" ident " : " term ")" : croBinder
-
-declare_syntax_cat croSignature
-syntax ident " : " term : croSignature
 
 declare_syntax_cat croMember
 syntax ident croBinder* " : " term " := " term : croMember
@@ -17,22 +20,21 @@ syntax ident " := " ident many(colGt ident) : croMember
 declare_syntax_cat croInput
 syntax "input " ident " := " ident : croInput
 
-syntax (name := croInterface) "interface " ident " where " many1Indent(ppLine croSignature) : command
-syntax (name := croReactive) "reactive " ident croBinder* " implements " ident
+syntax (name := croReactive) "reactive " ident croBinder* " : " ident
   " where " many1Indent(ppLine croMember) : command
 syntax (name := croSystem) "system " ident croBinder* " where"
   ppLine "root " " := " ident many(colGt ident) (ppLine croInput)* : command
 
 syntax (name := croSync) "sync " term : term
 syntax (name := croAsync) "async " term : term
-syntax (name := croAfter) "after " term:max term : term
+syntax (name := croAfter) "after " term:max ppHardSpace term : term
 
 declare_syntax_cat croCapture
 syntax ppHardSpace "(" ident " : " term " := " term ")" : croCapture
 syntax (name := croInlineAsync) (priority := high)
   ppAllowUngrouped "async " &"Action " croCapture* " do " doSeq : term
 syntax (name := croInlineAfter) (priority := high)
-  ppAllowUngrouped "after " term:max &"Action " croCapture* " do " doSeq : term
+  ppAllowUngrouped "after " term:max ppHardSpace &"Action " croCapture* " do " doSeq : term
 
 private abbrev Binder := Ident × Term
 
@@ -64,24 +66,17 @@ private structure InstanceDecl where
 
 private structure Template where
   parameters : Array Binder
+  references : NameMap Name
   interfaceName : Name
+  operations : Array Signature
   fields : Array Field
   handlers : Array Handler
   children : Array InstanceDecl
   deriving Inhabited
 
--- The raw declarations are retained across imports. A system elaborates them with
--- the concrete object identities and then lets Lean check the generated handlers.
-private initialize interfaces : SimplePersistentEnvExtension (Name × Array Syntax)
-    (NameMap (Array Syntax)) ←
-  registerSimplePersistentEnvExtension {
-    addEntryFn := fun state (name, signatures) => state.insert name signatures
-    addImportedFn := fun entries =>
-      entries.foldl (fun state entries => entries.foldl
-        (fun state (name, signatures) => state.insert name signatures) state) {}
-  }
-
-private initialize templates : SimplePersistentEnvExtension (Name × Syntax) (NameMap Syntax) ←
+-- Keep resolved interfaces and source bodies across imports. Systems elaborate the
+-- bodies once their concrete object identities are known.
+private initialize templates : SimplePersistentEnvExtension (Name × Template) (NameMap Template) ←
   registerSimplePersistentEnvExtension {
     addEntryFn := fun state (name, declaration) => state.insert name declaration
     addImportedFn := fun entries =>
@@ -99,8 +94,6 @@ private initialize editorAnchors : SimplePersistentEnvExtension (Name × Name) (
         (fun state (key, name) => state.insert key name) state) {}
   }
 
-private def interfaceKey (name : Name) : Name := .str `interfaces name.toString
-
 private def templateKey (name : Name) : Name := .str `templates name.toString
 
 private def addEditorAnchor (key : Name) (token : Ident) (documentation : String) : CommandElabM Unit := do
@@ -117,15 +110,21 @@ private def addEditorInfo (stx : Syntax) (key : Name) : CommandElabM Unit := do
   if let some name := (editorAnchors.getState (← getEnv)).find? key then
     pushInfoLeaf (.ofDocElabInfo { elaborator := .anonymous, stx, name, kind := .command })
 
-private def displayTerm (term : Term) : String :=
-  (term.raw.reprint.getD "").trimAscii.toString
+private def addFieldInfo (stx : Syntax) (interfaceName field : Name) : CommandElabM Unit := do
+  let env ← getEnv
+  if let some owner := findField? env interfaceName field then
+    if let some projection := getProjFnForField? env owner field then
+      liftCoreM <| addConstInfo stx projection
 
-private def operationDoc (owner : Name) (signature : Signature) : String :=
-  let arguments := signature.arguments.toList.map displayTerm
-  let result := if signature.kind == .sync then "Request " ++ displayTerm signature.result else "Action"
+private def operationDoc (owner : Name) (signature : Signature) : CoreM String := do
+  let arguments ← signature.arguments.toList.mapM fun term =>
+    return (← Lean.PrettyPrinter.ppTerm term).pretty
+  let result ← if signature.kind == .sync then
+    (fun formatted => "Request " ++ formatted.pretty) <$> Lean.PrettyPrinter.ppTerm signature.result
+  else pure "Action"
   let kind := if signature.kind == .sync then "Synchronous request" else "Asynchronous action"
   let type := String.intercalate " → " (arguments ++ [result])
-  s!"{kind} on `{owner}`.\n\n```lean\n{signature.name.getId} : {type}\n```"
+  return s!"{kind} on `{owner}`.\n\n```lean\n{signature.name.getId} : {type}\n```"
 
 private partial def lookup (entries : NameMap α) (scope name : Name) : Option (Name × α) :=
   match entries.find? (scope ++ name) with
@@ -150,37 +149,57 @@ private def distinct (names : Array Ident) : CommandElabM Unit := do
     seen := seen.insert name.getId
 
 private def operationType (type : Term) : Option (CallKind × Term) :=
-  if type.raw.isIdent && type.raw.getId == `Action then
+  if type.raw.isIdent && (type.raw.getId == `Action || type.raw.getId == ``Action) then
     some (.async, ⟨(mkIdent ``Unit).raw⟩)
   else if type.raw.getKind == ``Lean.Parser.Term.app && type.raw[0].isIdent &&
-      type.raw[0].getId == `Request && type.raw[1].getArgs.size == 1 then
+      (type.raw[0].getId == `Request || type.raw[0].getId == ``Request) &&
+      type.raw[1].getArgs.size == 1 then
     some (.sync, ⟨type.raw[1][0]⟩)
   else none
 
-private partial def signature (name : Ident) (type : Term) (arguments : Array Term := #[]) :
-    CommandElabM Signature := do
-  if type.raw.getKind == ``Lean.Parser.Term.arrow then
-    signature name ⟨type.raw[2]⟩ (arguments.push ⟨type.raw[0]⟩)
-  else if let some (kind, result) := operationType type then
-    return { name, arguments, result, kind }
-  else
-    throwErrorAt type "expected Request with a result type, or Action"
+private def resolveInterface (id : Ident) : CommandElabM Name := do
+  let name ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id.raw
+  unless isStructure (← getEnv) name do
+    throwErrorAt id "expected a structure interface"
+  unless (← getConstInfo name).type.isSort do
+    throwErrorAt id "interface '{name}' must be a structure without parameters"
+  return name
 
-private def parseInterface (members : Array Syntax) : CommandElabM (Array Signature) := do
-  members.mapM fun member => do
-    let `(croSignature| $name:ident : $type:term) := member
-      | throwErrorAt member "expected an interface operation"
-    signature name type
+private def signatureTerm (type : Expr) : MetaM Term :=
+  withOptions (fun opts => opts.setBool `pp.fullNames true |>.setBool `pp.notation false)
+    (Lean.PrettyPrinter.delab type)
 
-private def parseTemplate (declaration : Syntax) (scope : Name)
-    (known : NameMap (Array Syntax)) : CommandElabM Template := do
-  let `(command| reactive $_:ident $params:croBinder* implements $iface:ident
+private def readInterface (name : Name) : CommandElabM (Array Signature) := liftTermElabM do
+  let info ← getConstInfo name
+  let fields := (getStructureFieldsFlattened (← getEnv) name false).toList.eraseDups.toArray
+  Meta.withLocalDeclD `self (mkConst name (info.levelParams.map Level.param)) fun self =>
+    fields.mapM fun field => do
+      let projection ← Meta.mkProjection self field
+      let type ← Meta.inferType projection
+      Meta.forallTelescopeReducing type fun args result => do
+        let arguments ← args.mapM fun arg => do
+          let decl ← arg.fvarId!.getDecl
+          unless decl.binderInfo.isExplicit && !decl.type.hasFVar do
+            throwError "operation '{field}' requires explicit, nondependent arguments"
+          signatureTerm decl.type
+        let name := mkIdent field
+        if result.isConstOf ``Action then
+          return { name, arguments, result := ⟨(mkIdent ``Unit).raw⟩, kind := .async }
+        if result.isAppOfArity ``Request 1 && !result.hasFVar then
+          return { name, arguments, result := ← signatureTerm result.appArg!, kind := .sync }
+        throwError "interface field '{field}' must be a Request or an Action"
+
+private def parseTemplate (declaration : Syntax) : CommandElabM Template := do
+  let `(command| reactive $_:ident $params:croBinder* : $iface:ident
       where $members:croMember*) := declaration
     | throwErrorAt declaration "expected a reactive definition"
-  let some (interfaceName, entries) := lookup known scope iface.getId
-    | throwErrorAt iface "unknown interface '{iface.getId}'"
-  let expected ← parseInterface entries
+  let interfaceName ← resolveInterface iface
+  let operations ← withRef iface <| readInterface interfaceName
   let parameters ← params.mapM parseBinder
+  let mut references : NameMap Name := {}
+  for (parameter, type) in parameters do
+    if let some ref := referenceInterface type then
+      references := references.insert parameter.getId (← resolveInterface ref)
   let mut fields := #[]
   let mut handlers := #[]
   let mut children := #[]
@@ -190,7 +209,7 @@ private def parseTemplate (declaration : Syntax) (scope : Name)
       children := children.push { name, implementation, arguments }
     | `(croMember| $name:ident $args:croBinder* : $type:term := $body:term) =>
       if let some (kind, result) := operationType type then
-        let some entry := expected.find? (fun entry => entry.name.getId == name.getId)
+        let some entry := operations.find? (fun entry => entry.name.getId == name.getId)
           | throwErrorAt name "operation '{name.getId}' is absent from interface '{interfaceName}'"
         if entry.kind != kind || entry.arguments.size != args.size then
           throwErrorAt name "operation '{name.getId}' has a different kind or arity from its interface"
@@ -204,12 +223,12 @@ private def parseTemplate (declaration : Syntax) (scope : Name)
     | _ => throwErrorAt member "expected a state field, handler, or static child"
   distinct (parameters.map Prod.fst ++ fields.map Field.name ++ handlers.map Handler.name ++
     children.map InstanceDecl.name ++ #[mkIdent `self])
-  for entry in expected do
+  for entry in operations do
     unless handlers.any (fun handler => handler.name.getId == entry.name.getId) do
       throwErrorAt iface "implementation is missing operation '{entry.name.getId}'"
   for handler in handlers do
     distinct (parameters.map Prod.fst ++ fields.map Field.name ++ handler.binders.map Prod.fst)
-  return { parameters, interfaceName, fields, handlers, children }
+  return { parameters, references, interfaceName, operations, fields, handlers, children }
 
 private def callTarget (call : Syntax) : Syntax :=
   if call.getKind == ``Lean.Parser.Term.app then call[0] else call
@@ -227,31 +246,16 @@ private partial def addHandlerInfo (owner scope : Name) (template : Template) (s
       let method := Name.mkSimple method
       if receiver == `self then
         addEditorInfo target (templateKey owner ++ method)
-      else if let some (_, type) := template.parameters.find? (fun p => p.1.getId == receiver) then
-        if let some iface := referenceInterface type then
-          if let some (name, _) := lookup (interfaces.getState env) scope iface.getId then
-            addEditorInfo target (interfaceKey name ++ method)
+      else if let some name := template.references.find? receiver then
+        addFieldInfo target name method
       else if let some child := template.children.find? (fun child => child.name.getId == receiver) then
         if let some (implementation, _) := lookup (templates.getState env) scope child.implementation.getId then
           addEditorInfo target (templateKey implementation ++ method)
   for child in stx.getArgs do
     addHandlerInfo owner scope template child
 
-@[command_elab croInterface] private def elabInterface : CommandElab := fun declaration => do
-  let `(command| interface $name:ident where $members:croSignature*) := declaration
-    | throwUnsupportedSyntax
-  let entries ← parseInterface (members.map TSyntax.raw)
-  distinct (entries.map Signature.name)
-  let fullName := (← getCurrNamespace) ++ name.getId
-  if (interfaces.getState (← getEnv)).contains fullName then
-    throwErrorAt name "interface '{fullName}' is already defined"
-  addEditorAnchor (interfaceKey fullName) name s!"CRO interface `{fullName}`."
-  for entry in entries do
-    addEditorAnchor (interfaceKey fullName ++ entry.name.getId) entry.name (operationDoc fullName entry)
-  modifyEnv (interfaces.addEntry · (fullName, members.map TSyntax.raw))
-
 @[command_elab croReactive] private def elabReactive : CommandElab := fun declaration => do
-  let `(command| reactive $name:ident $_:croBinder* implements $iface:ident
+  let `(command| reactive $name:ident $_:croBinder* : $_:ident
       where $_:croMember*) := declaration
     | throwUnsupportedSyntax
   let scope ← getCurrNamespace
@@ -259,22 +263,15 @@ private partial def addHandlerInfo (owner scope : Name) (template : Template) (s
   let env ← getEnv
   if (templates.getState env).contains fullName then
     throwErrorAt name "reactive definition '{fullName}' is already defined"
-  let known := interfaces.getState env
-  let template ← parseTemplate declaration scope known
+  let template ← parseTemplate declaration
   let key := templateKey fullName
   addEditorAnchor key name
-    s!"CRO reactive definition `{fullName}` implementing `{template.interfaceName}`."
-  let entries ← parseInterface ((known.find? template.interfaceName).getD #[])
+    s!"CRO reactive definition `{fullName}` with interface `{template.interfaceName}`."
   for handler in template.handlers do
-    if let some entry := entries.find? (fun entry => entry.name.getId == handler.name.getId) then
-      addEditorAnchor (key ++ handler.name.getId) handler.name (operationDoc fullName entry)
-      addEditorInfo handler.name.raw (interfaceKey template.interfaceName ++ entry.name.getId)
-  modifyEnv (templates.addEntry · (fullName, declaration))
-  addEditorInfo iface.raw (interfaceKey template.interfaceName)
-  for (_, type) in template.parameters do
-    if let some ref := referenceInterface type then
-      if let some (name, _) := lookup known scope ref.getId then
-        addEditorInfo ref.raw (interfaceKey name)
+    if let some entry := template.operations.find? (fun entry => entry.name.getId == handler.name.getId) then
+      addEditorAnchor (key ++ handler.name.getId) handler.name (← liftCoreM <| operationDoc fullName entry)
+      addFieldInfo handler.name.raw template.interfaceName entry.name.getId
+  modifyEnv (templates.addEntry · (fullName, template))
   for child in template.children do
     if let some (implementation, _) := lookup (templates.getState (← getEnv)) scope child.implementation.getId then
       addEditorInfo child.implementation.raw (templateKey implementation)
@@ -289,20 +286,19 @@ private structure ObjectDecl where
   arguments : Array Ident
   deriving Inhabited
 
-private partial def collectObjects (implementations : NameMap Syntax) (known : NameMap (Array Syntax))
+private partial def collectObjects (implementations : NameMap Template)
     (scope path : Name) (source : InstanceDecl) (parent : Option Nat) (ancestors : List Name)
     (objects : Array ObjectDecl) : CommandElabM (Array ObjectDecl) := do
-  let some (implementation, definition) := lookup implementations scope source.implementation.getId
+  let some (implementation, template) := lookup implementations scope source.implementation.getId
     | throwErrorAt source.implementation "unknown reactive definition '{source.implementation.getId}'"
   if implementation ∈ ancestors then
     throwErrorAt source.implementation "recursive object instantiation through '{implementation}'"
-  let template ← parseTemplate definition implementation.getPrefix known
   unless template.parameters.size == source.arguments.size do
     throwErrorAt source.implementation "expected {template.parameters.size} constructor arguments for '{implementation}'"
   let index := objects.size
   let mut result := objects.push { path, parent, implementation, template, arguments := source.arguments }
   for child in template.children do
-    result ← collectObjects implementations known implementation.getPrefix (path ++ child.name.getId)
+    result ← collectObjects implementations implementation.getPrefix (path ++ child.name.getId)
       child (some index) (implementation :: ancestors) result
   return result
 
@@ -316,12 +312,12 @@ private structure Object where
   arguments : Array (Name × Binding)
   deriving Inhabited
 
-private def bindObjects (known : NameMap (Array Syntax)) (declarations : Array ObjectDecl)
+private def bindObjects (declarations : Array ObjectDecl)
     (inputs : Array Binder) : CommandElabM (Array Object) := do
   let mut resolved : Array Object := #[]
   for node in declarations do
     let mut arguments := #[]
-    for ((parameter, type), arg) in node.template.parameters.zip node.arguments do
+    for ((parameter, _), arg) in node.template.parameters.zip node.arguments do
       let name := arg.getId
       let binding : Option Binding := match node.parent with
         | none => (inputs.findIdx? (fun pair : Binder => pair.1.getId == name)).map Binding.input
@@ -333,13 +329,11 @@ private def bindObjects (known : NameMap (Array Syntax)) (declarations : Array O
           else (enclosing.arguments.find? (fun pair : Name × Binding => pair.1 == name)).map Prod.snd
       let some binding := binding
         | throwErrorAt arg "unknown constructor argument '{name}'"
-      match binding, referenceInterface type with
-      | .reference index, some interfaceRef =>
-        let some (expected, _) := lookup known node.implementation.getPrefix interfaceRef.getId
-          | throwErrorAt interfaceRef "unknown interface '{interfaceRef.getId}'"
+      match binding, node.template.references.find? parameter.getId with
+      | .reference index, some expected =>
         let actual := declarations[index]!.template.interfaceName
-        if actual != expected then
-          throwErrorAt arg "object implements '{actual}', expected '{expected}'"
+        unless actual == expected || (← getAllParentStructures actual).contains expected do
+          throwErrorAt arg "object has interface '{actual}', expected '{expected}'"
       | .input _, none => pure ()
       | _, _ => throwErrorAt arg "argument kind does not match parameter '{parameter.getId}'"
       arguments := arguments.push (parameter.getId, binding)
@@ -405,6 +399,9 @@ private def resolveCall (model : Compilation) (owner : Nat) (call : Syntax) :
       | _ => none
   let some destination := destination
     | throwErrorAt target "unknown reactive receiver '{receiver}'"
+  if let some interfaceName := object.declaration.template.references.find? receiver then
+    unless (findField? (← getEnv) interfaceName (Name.mkSimple method)).isSome do
+      throwErrorAt target "unknown operation '{method}' on '{receiver}'"
   let some index := model.operations.findIdx? (fun operation =>
       operation.owner == destination && operation.signature.name.getId == Name.mkSimple method)
     | throwErrorAt target "unknown operation '{method}' on '{receiver}'"
@@ -676,17 +673,15 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
   let inputs ← params.mapM parseBinder
   distinct (inputs.map Prod.fst)
   let env ← getEnv
-  let known := interfaces.getState env
   let scope ← getCurrNamespace
-  let declarations ← collectObjects (templates.getState env) known scope `root
+  let declarations ← collectObjects (templates.getState env) scope `root
     { name := mkIdent `root, implementation, arguments } none [] #[]
   addEditorInfo implementation.raw (templateKey declarations[0]!.implementation)
-  let objects ← bindObjects known declarations inputs
+  let objects ← bindObjects declarations inputs
   let mut operations := #[]
   for owner in [:objects.size] do
     let template := objects[owner]!.declaration.template
-    let signatures ← parseInterface ((known.find? template.interfaceName).getD #[])
-    for signature in signatures do
+    for signature in template.operations do
       let some handler := template.handlers.find? (fun handler =>
           handler.name.getId == signature.name.getId)
         | throwErrorAt name "internal error: missing operation '{signature.name.getId}'"

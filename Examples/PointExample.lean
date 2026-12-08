@@ -9,12 +9,12 @@ structure Point where
   y : Int := 0
   deriving Repr, DecidableEq
 
-interface PointView where
+structure PointView where
   value : Request Point
   increaseX : Int → Request Unit
   decreaseY : Int → Request Unit
 
-reactive LinkedPoint (friend : Ref AmountCounter) implements PointView where
+reactive LinkedPoint (friend : Ref AmountCounter) : PointView where
   position : Point := {}
 
   value : Request Point := pure position
@@ -28,10 +28,10 @@ reactive LinkedPoint (friend : Ref AmountCounter) implements PointView where
     let y ← sync friend.decrease amount
     position := { position with y := y }
 
-interface PointStartup where
+structure PointStartup where
   run : Request (Point × Point)
 
-reactive PointRoot implements PointStartup where
+reactive PointRoot : PointStartup where
   ca := LinkedAmountCounter cb
   cb := LinkedAmountCounter ca
   point := LinkedPoint ca

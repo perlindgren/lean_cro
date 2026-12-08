@@ -31,11 +31,11 @@ structure Environment where
 def Environment.console (seed : UInt64) : Environment :=
   ⟨fun cue => Console.capture.println (render cue), seed⟩
 
-interface Timer where
+structure Timer where
   reset : Request Unit
   sample : Request Nat
 
-reactive Stopwatch implements Timer where
+reactive Stopwatch : Timer where
   started : Nat := 0
 
   reset : Request Unit := do
@@ -44,13 +44,13 @@ reactive Stopwatch implements Timer where
   sample : Request Nat := do
     return (← now) - started
 
-interface Generator where
+structure Generator where
   next : Request Nat
 
 private def nextSeed (seed : UInt64) : UInt64 :=
   seed * 6364136223846793005 + 1442695040888963407
 
-reactive RandomGenerator (env : Environment) implements Generator where
+reactive RandomGenerator (env : Environment) : Generator where
   seed : UInt64 := env.seed
 
   next : Request Nat := do
@@ -72,11 +72,10 @@ theorem waitDuration_bounds (sample : Nat) :
   unfold waitDuration seconds milliseconds
   omega
 
-interface Controls where
+structure Controls where
   enter : Request Unit
 
-reactive Reflex (env : Environment) (timer : Ref Timer) (random : Ref Generator)
-    implements Controls where
+reactive Reflex (env : Environment) (timer : Ref Timer) (random : Ref Generator) : Controls where
   phase : Phase := .idle
 
   enter : Request Unit := do
@@ -99,10 +98,10 @@ reactive Reflex (env : Environment) (timer : Ref Timer) (random : Ref Generator)
       env.display (.result elapsed)
       phase := .idle
 
-interface Boot where
+structure Boot where
   run : Request Unit
 
-reactive Root (env : Environment) implements Boot where
+reactive Root (env : Environment) : Boot where
   timer := Stopwatch
   random := RandomGenerator env
   reflex := Reflex env timer random

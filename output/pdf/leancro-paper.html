@@ -47,15 +47,14 @@
 </section>
 <section class="page">
 <h2>2. Surface language and static instantiation</h2>
-<p>An interface lists operations using Lean-style field signatures. A <code>Request α</code> returns a value synchronously to its caller, including the case <code>Request Unit</code>. An <code>Action</code> is a separate activation. Operations may take typed arguments, and enqueued arguments become part of the message. An object definition supplies private state, initialization, and handlers. The elaborator checks the handler signatures against the interface when it elaborates the system.</p>
-<pre>interface Counter where
+<p>An ordinary Lean structure lists the operations of an interface. A <code>Request α</code> returns a value synchronously to its caller, and an <code>Action</code> is a separate activation. An object definition names its interface as a result type and supplies private state, initialization, and handlers. The elaborator reads the structure's field types and checks the handlers against them.</p>
+<pre>structure Counter where
   value : Request Int
   increase : Request Unit
   decrease : Request Unit
   tick : Action
 
-reactive LinkedCounter (env : Console) (friend : Ref Counter)
-    implements Counter where
+reactive LinkedCounter (env : Console) (friend : Ref Counter) : Counter where
   count : Int := 0
 
   value : Request Int := pure count
@@ -70,7 +69,7 @@ reactive LinkedCounter (env : Console) (friend : Ref Counter)
     sync self.increase</pre>
 <p class="caption">Listing 1. A counter implementation, with the console output in <code>decrease</code> omitted for brevity. A state read in <code>value</code> takes place when the request runs.</p>
 <p>The root binds two instances of the same implementation. The compiler allocates their identities before resolving references, so each counter may refer to the other. The runtime receives a single root entry and supplies the environment values used by its constructors.</p>
-<pre>reactive CounterRoot (env : Console) implements Startup where
+<pre>reactive CounterRoot (env : Console) : Startup where
   ca := LinkedCounter env cb
   cb := LinkedCounter env ca
 
@@ -138,7 +137,7 @@ phase := .waiting message</pre>
 </section>
 <section class="page">
 <h2>5. Prototype validation</h2>
-<p>The artifact is available at revision <code>892ea9917f1e721c006ffcdfc21128732f6afc6b</code> and uses Lean 4.36.0. The build, 24 Lean test examples, and 13 compiler rejection cases passed. Positive checks cover typed payloads, heterogeneous wiring, static resource footprints, capture timing, cancellation, retry, and the timer/input tie. Rejection cases include wrong payload types, missing references, synchronous cycles, and an inline action that refers to an uncaptured local. The terminal program was exercised through an early press followed by a completed timed round. <a href="#r6">[6]</a></p>
+<p>The original artifact at revision <code>892ea9917f1e721c006ffcdfc21128732f6afc6b</code> uses Lean 4.36.0. Its build, 24 Lean test examples, and 13 compiler rejection cases passed. Positive checks cover typed payloads, heterogeneous wiring, static resource footprints, capture timing, cancellation, retry, and the timer/input tie. Rejection cases include wrong payload types, missing references, synchronous cycles, and an inline action that refers to an uncaptured local. The terminal program was exercised through an early press followed by a completed timed round. The listings use the revised surface syntax. <a href="#r6">[6]</a></p>
 <pre>lake build
 lake env lean Tests/Reactive.lean
 lake env lean Tests/Reflex.lean
