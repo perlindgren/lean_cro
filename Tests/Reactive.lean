@@ -169,3 +169,42 @@ example :
   native_decide
 
 end ComposedInterfaces
+
+namespace QueueCapacity
+
+structure Boot where
+  run : Request Unit
+  fan : Action
+  leaf : Action
+
+reactive Finite : Boot where
+  run : Request Unit := do
+    async self.fan
+  fan : Action := do
+    async self.leaf
+    async self.leaf
+  leaf : Action := pure ()
+
+system Fanout where
+  root := Finite
+
+reactive Growing : Boot where
+  run : Request Unit := do
+    async self.fan
+  fan : Action := do
+    async self.fan
+    async self.fan
+  leaf : Action := pure ()
+
+system Unbounded where
+  root := Growing
+
+private def capacityIs (exported : String) (expected : Option Nat) : Bool :=
+  match Lean.Json.parse exported >>= (·.getObjValAs? (Option Nat) "queueCapacity") with
+  | .ok bound => bound == expected
+  | .error _ => false
+
+example : capacityIs Fanout.backendIR (some 2) = true := by native_decide
+example : capacityIs Unbounded.backendIR none = true := by native_decide
+
+end QueueCapacity

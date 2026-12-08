@@ -33,142 +33,227 @@
 <article>
 <section class="page">
 <h1>LeanCro<br />Statically Wired Reactive Objects in Lean</h1>
-<p class="meta">Research draft · 7 December 2026</p>
+<p class="meta">Research draft · 8 December 2026</p>
 <div class="abstract">
 <h3>Abstract</h3>
-<p>Reactive-object programs describe systems in terms of local state, synchronous requests, and asynchronous actions. A real-time implementation also needs to identify the state an activation may access and the time at which it may run. LeanCro is an embedded Lean 4 language that fixes object identities and wiring at elaboration. Its prototype generates typed definitions for a pure host model together with an instance-level graph of explicit calls and sends. The host model includes external input, timed release, and cancellation by message ticket. A port of Timber's <em>Reflex</em> reaction timer demonstrates a machine-checked timing property. Under zero-overhead execution and dispatch at release, an uncancelled round spends at least two seconds and strictly less than four seconds in its waiting state. We describe how the graph could supply a task–resource model to RTIC and identify the additional proofs needed for a hardware timing claim.</p>
+<p>LeanCro is an embedded Lean 4 language for reactive systems with fixed object identities and wiring. An elaborated system produces executable Lean definitions and an instance-level graph of calls and sends. We use symbolic execution to explain two checked results. A pair of <code>Int32</code> counters can keep exchanging delayed messages while using one pending-message slot and keeping each counter in a tight range. A port of Timber's <em>Reflex</em> reaction timer enters Counting between two and four seconds after entering Waiting under an ideal clock and dispatch model. We trace both proofs down to the generated handlers and describe the obligations for turning these results into an RTIC memory layout and timing analysis.</p>
 </div>
 
-<h2>1. Introduction</h2>
-<p>A reactive controller has two descriptions. The application describes what happens when an input arrives, a request returns, or a timer releases a message. The runtime needs concrete entry points, state resources, and scheduling parameters. In a prototype the second description is often supplied independently. A change to a synchronous call can then change the resources used by an activation without changing any hand-written task declaration.</p>
-<p>In Timber, an object maintains private state and exposes synchronous requests and asynchronous actions through an interface. Constructors can build objects as a program runs, and the platform supplies an environment to the root. LeanCro adopts the reactive interface and environment ideas. It fixes the application's set of objects and their links before startup, so a call through a link such as <code>friend</code> can be resolved to a concrete object in each system. <a href="#r1">[1]</a></p>
-<p>Lean serves as both the implementation language and the language in which properties are stated. The application author writes ordinary Lean expressions inside handlers, while the DSL gives object declarations, calls, sends, and input bindings explicit syntax. Elaboration produces ordinary Lean definitions that can be run and inspected by proofs. The same system also exposes metadata for the declared object graph and recognized message operations. Lean's extensible syntax and elaboration make this embedding possible within the existing language. <a href="#r3">[3]</a></p>
-<p>The prototype contributes a static instantiation model, an executable semantics for message occurrences, and a timing theorem over the generated Reflex handlers. The longer-term objective is to carry such proofs through to a bare-metal executable by relating its scheduler and platform effects to the Lean semantics.</p>
+<h2>1. What the counter can tell us</h2>
+<p>Suppose two tasks take turns sending a tick to each other. Each task completes, but the application can run indefinitely. How much queue storage does it need? If each activation consumes the only pending tick and posts exactly one successor, one pending slot suffices. Proving that fact gives the backend a capacity it can use before startup. Proving a range for each counter gives it a bound on the values the state cells need to represent.</p>
+<p>Timber provides the model of encapsulated state, synchronous requests, asynchronous actions, and a root supplied with a platform environment. LeanCro fixes object identities and their links before startup. Two instances of a counter have separate state even when they use identical handler code. In RTIC terms, the two states are candidates for distinct resources, and a chain of synchronous calls tells us which resources an activation may need. <a href="#r1">[1]</a> <a href="#r5">[5]</a></p>
+<h3>Reading the proofs</h3>
+<p>If you know symbolic execution, think of a Lean proof here as a symbolic execution argument with its assumptions and conclusions checked. Leave the initial clock or random seed symbolic, split on a condition such as whether a message is released, and simplify the program in each branch. To cover an unbounded run, prove that one update preserves a property, then use induction to extend it to any finite prefix.</p>
+<p>The counter develops that pattern first. Reflex then adds a numeric bound on time. Both proofs are about the generated Lean model. The closing section explains what a target implementation must establish to use those results.</p>
 </section>
 <section class="page">
-<h2>2. Surface language and static instantiation</h2>
-<p>An ordinary Lean structure lists the operations of an interface. A <code>Request α</code> returns a value synchronously to its caller, and an <code>Action</code> is a separate activation. An object definition names its interface as a result type and supplies private state, initialization, and handlers. The elaborator reads the structure's field types and checks the handlers against them.</p>
+<h2>2. Reading a LeanCro program</h2>
+<p>An ordinary Lean <code>structure</code> describes the named interface. Read its fields like method signatures in a Rust trait. <code>Request Int32</code> describes a synchronous request returning a signed 32-bit value. <code>Request Unit</code> returns the trivial value, analogous to Rust's <code>()</code>. An <code>Action</code> runs as its own activation. A <code>Ref Counter</code> names a statically resolved target through the <code>Counter</code> interface.</p>
 <pre>structure Counter where
-  value : Request Int
+  value : Request Int32
   increase : Request Unit
   decrease : Request Unit
   tick : Action
 
-reactive LinkedCounter (env : Console) (friend : Ref Counter) : Counter where
-  count : Int := 0
+reactive LinkedCounter
+    (env : Console) (id : Nat) (friend : Ref Counter) : Counter where
+  count : Int32 := 0
 
-  value : Request Int := pure count
+  value : Request Int32 := pure count
   increase : Request Unit := do
     count := count + 1
-    env.println s!"increase: count = {count}"
-    sync friend.decrease
-    async friend.tick
+    let _ ← after (seconds 1) friend.tick
   decrease : Request Unit := do
     count := count - 1
   tick : Action := do
-    sync self.increase</pre>
-<p class="caption">Listing 1. A counter implementation, with the console output in <code>decrease</code> omitted for brevity. A state read in <code>value</code> takes place when the request runs.</p>
-<p>The root binds two instances of the same implementation. The compiler allocates their identities before resolving references, so each counter may refer to the other. The runtime receives a single root entry and supplies the environment values used by its constructors.</p>
-<pre>reactive CounterRoot (env : Console) : Startup where
-  ca := LinkedCounter env cb
-  cb := LinkedCounter env ca
+    sync self.increase
+    sync friend.decrease</pre>
+<p class="caption">Listing 1. The delayed Int32 counter with its console output omitted. <code>pure count</code> returns the current count without any other effect. <code>←</code> binds a computation's result. The underscore discards the scheduling ticket.</p>
+<pre>structure Startup where
+  run : Request Unit
 
+reactive CounterRoot (env : Console) (first : Nat) (second : Nat) : Startup where
+  ca := LinkedCounter env first cb
+  cb := LinkedCounter env second ca
   run : Request Unit := do
-    sync ca.increase
+    let _ ← async ca.tick
 
-system Counters (env : Console) where
-  root := CounterRoot env</pre>
-<p class="caption">Listing 2. Static sibling references. <code>Startup</code> declares <code>run : Request Unit</code>. Startup log lines are omitted.</p>
-<p>Elaboration resolves constructor arguments and checks interface compatibility. It generates a typed store, a message type, per-instance handlers, a dispatcher, and the root entry point. The constructor graph must describe a finite set of instances. Mutual references between existing instances are allowed. The prototype rejects recursive instantiation and cycles in the synchronous call graph. Asynchronous feedback, such as a counter queuing a tick for its friend, may continue across activations.</p>
+system Counters (env : Console) (first : Nat) (second : Nat) where
+  root := CounterRoot env first second</pre>
+<p class="caption">Listing 2. The root and system, with startup logging omitted. The host supplies the console and counter IDs.</p>
+<p><code>: Counter where</code> names the interface that the instance exposes. <code>count : Int32 := 0</code> declares and initializes its private state. In the root, <code>ca := ...</code> and <code>cb := ...</code> declare static children. The compiler allocates both identities before resolving their links, so the two instances can refer to each other.</p>
 </section>
 <section class="page">
-<h2>3. Execution model and resource analysis</h2>
-<h3>3.1 A typed queue and logical time</h3>
-<p>The reference executor is a pure Lean state computation. Its machine contains the generated store, a monotonic clock in integer microseconds, a pending-message list, a ticket counter, and a trace. An immediate send releases its message at the current clock value. A delayed send establishes an earliest release at the current clock value plus the requested delay. The executor selects the earliest released queue entry and preserves submission order among entries with the same release. It removes the entry before invoking its handler. Handler operations do not themselves advance the logical clock.</p>
+<h2>3. The executable model</h2>
+<p>Elaboration is the compile-time step that resolves the DSL declarations and generates ordinary Lean definitions. A <code>system</code> produces a typed store, a message type, handlers specialized to concrete object identities, a dispatcher, and the startup and input entries. In Rust terms, you can think of the message type as an <code>enum</code> with a variant for each concrete action and fields for its payload. The Lean proofs evaluate these generated definitions. <a href="#r3">[3]</a> <a href="#r6">[6]</a></p>
 <table>
-<thead><tr><th>Operation</th><th>Effect in the reference model</th></tr></thead>
+<thead><tr><th>Operation</th><th>Effect in the reference executor</th></tr></thead>
 <tbody>
-<tr><td><code>sync x.f a</code></td><td>Run the resolved request within the current activation and return its result.</td></tr>
-<tr><td><code>async x.f a</code></td><td>Queue a typed action occurrence at the current time.</td></tr>
-<tr><td><code>after d Action do …</code></td><td>Queue a private action at the current time plus <code>d</code> and return its ticket.</td></tr>
-<tr><td><code>abort ticket</code></td><td>Remove the matching pending occurrence, when present.</td></tr>
-<tr><td><code>input k := root.x.f</code></td><td>Expose a statically resolved parameterless <code>Request Unit</code> to the environment.</td></tr>
+<tr><td><code>sync x.f a</code></td><td>Run the request within the current activation and return its result.</td></tr>
+<tr><td><code>async x.f a</code></td><td>Queue an action eligible at the current logical time.</td></tr>
+<tr><td><code>after d x.f a</code></td><td>Queue an action with earliest release at current time plus <code>d</code>. Return a ticket.</td></tr>
+<tr><td><code>abort ticket</code></td><td>Remove that occurrence if it is still pending.</td></tr>
+<tr><td><code>input k := root.x.f</code></td><td>Expose a particular parameterless <code>Request Unit</code> as an input entry.</td></tr>
 </tbody>
 </table>
-<p class="caption">Table 1. Core operations used by the examples.</p>
-<p>An inline action has one generated handler and a typed constructor at each send site for each object instance. Explicit captures are evaluated at the send and carried as payload fields. Object state is read when the handler runs. Thus even a send inside a loop can create several occurrences of the same action, each with a distinct ticket, while the set of action identities stays fixed.</p>
-
-<h3>3.2 Instance-level calls and state resources</h3>
-<p>The generated model records source, destination, and kind for explicit <code>sync</code> and <code>async</code> operations. For an entry <em>e</em>, let <em>Reach<sub>s</sub>(e)</em> contain <em>e</em> and the methods reachable along synchronous edges. The analysis assigns the state of each stateful owner in this closure to the entry's resource set. Counting an owner's state conservatively also covers a method that happens to leave that state untouched.</p>
-<p class="equation"><em>Resources(e) = { owner(m) | m <span class="math-symbol">∈</span> Reach<sub>s</sub>(e), owner(m) declares state }.</em></p>
-<p>For the counter, startup reaches <code>ca.increase</code> and <code>cb.decrease</code> synchronously. The send to <code>cb.tick</code> creates a separate entry that has its own synchronous closure. Reflex similarly gives its inline timer action a separate call-graph node. In both cases the resource set is calculated over concrete object identities, so two instances of the same implementation can contribute different resources. The current metadata describes recognized DSL calls. An effect discipline and a checked summary for arbitrary Lean helpers are needed for a whole-program soundness theorem.</p>
-<pre>root.run  ──sync──▶ ca.increase ──sync──▶ cb.decrease
-                         │
-                         └────────async──▶ cb.tick</pre>
-<p class="caption">Figure 1. The first activation in the counter. Only the synchronous chain contributes to startup's object-state resource set.</p>
+<p class="caption">Table 1. The two examples use these operations and the inline form <code>after d Action do …</code>.</p>
+<p>A machine update takes a machine value and returns its successor. At the application boundary the relevant configuration is the object states and outstanding messages. The reference machine also tracks a logical clock in microseconds, ticket generation, and a trace. The host advances the clock. Handler execution itself leaves the logical clock fixed. The executor checks the queue head, removes it if released, then runs its handler. Earliest release with FIFO ties is the policy of this executor.</p>
+<p>An inline action can capture a local value explicitly. The capture is evaluated when the message is sent. Reads of the object's state occur when the handler executes. This is like putting a by-value field in a Rust message variant while accessing the current resource when the task runs.</p>
+<h3>From calls to candidate RTIC resources</h3>
+<p>Start at an activation entry and follow only synchronous edges. The states of the objects you encounter form its conservative resource set. In <code>AfterInt32</code>, <code>ca.tick</code> reaches both <code>ca.increase</code> and <code>cb.decrease</code>. The send to <code>cb.tick</code> starts a separate activation with its own resource set. The model records explicit DSL operations. A proof covering arbitrary Lean helpers would also need to account for their effects.</p>
 </section>
 <section class="page">
-<h2>4. Reflex and a machine-checked timing bound</h2>
-<p>Timber's Reflex example is a reaction-time tester. The LeanCro port gives the root three fixed children, a tester, a stopwatch, and a pseudo-random generator. Startup displays a prompt. The environment forwards Return through a static input binding to the tester. The application supplies typed display cues, which the host renders as terminal text. <a href="#r2">[2]</a></p>
+<h2>4. Counter proof, one update at a time</h2>
+<p>Each <code>tick</code> increases its own counter, schedules the peer's tick, and then decreases the peer's counter before returning. Let <em>ca</em> and <em>cb</em> denote the two signed counter values. A range alone is too weak to prove that the next tick preserves the range. For example, increasing <em>ca</em> from an arbitrary state with <em>ca</em> already equal to one could produce two. We strengthen the invariant by relating the store to the pending message.</p>
 <table>
-<thead><tr><th>State and event</th><th>Transition</th></tr></thead>
+<thead><tr><th>Sole pending tick</th><th>Store before dispatch and store after dispatch</th></tr></thead>
 <tbody>
-<tr><td>Idle, Return</td><td>Draw a sample, schedule the private Go action, display “Wait…”, and store the ticket in Waiting.</td></tr>
-<tr><td>Waiting, Return</td><td>Cancel that ticket, display “Cheat!!!”, and enter Idle.</td></tr>
-<tr><td>Waiting, Go action</td><td>Reset the stopwatch, display “Go!”, and enter Counting.</td></tr>
-<tr><td>Counting, Return</td><td>Sample and display elapsed time, then enter Idle.</td></tr>
+<tr><td><code>ca.tick</code></td><td>Before <code>(0, 0)</code>. After <code>(1, -1)</code> with <code>cb.tick</code> pending.</td></tr>
+<tr><td><code>cb.tick</code></td><td>Before <code>(1, -1)</code>. After <code>(0, 0)</code> with <code>ca.tick</code> pending.</td></tr>
 </tbody>
 </table>
-<p class="caption">Table 2. Reflex transitions. At an equal timestamp, the host model dispatches the timer before delivering Return.</p>
-<pre>let message ← after delay Action do
-  sync timer.reset
-  env.display .go
-  phase := .counting
-env.display .wait
-phase := .waiting message</pre>
-<p class="caption">Listing 3. Scheduling the Go action and recording its cancellation ticket in Waiting.</p>
-<p>The delay, in microseconds, is <em>D(x) = 2,000,000 + 1,000 (x mod 2,000)</em>. Every natural sample yields a delay from <em>2,000,000</em> through <em>3,999,000</em> microseconds. The arithmetic bound therefore holds independently of the distribution of the samples.</p>
+<p class="caption">Table 2. The pair is ordered as <code>(ca, cb)</code>. An update before release stays in its current row.</p>
+<pre>private def countsBeforeTick : Counters.Message → Counters.Store
+  | .action_4 =&gt; ⟨0, 0⟩
+  | .action_8 =&gt; ⟨1, -1⟩
+
+private def counterPhase (machine : HostState) : Prop :=
+  ∃ entry : Pending Counters.Message,
+    machine.pending = [entry] ∧ machine.store = countsBeforeTick entry.message</pre>
+<p class="caption">Listing 3. The actual invariant from <code>AfterInt32Example.lean</code>. The generated variants <code>action_4</code> and <code>action_8</code> dispatch <code>ca.tick</code> and <code>cb.tick</code>. <code>∃</code> means “there exists” and <code>∧</code> means “and”.</p>
+<p><strong>Startup.</strong> Both counters start at zero and the root posts <code>ca.tick</code>. Evaluating the generated startup function gives the first row for any initial time and console.</p>
+<p><strong>Before release.</strong> <code>tickAt_singleton</code> splits on whether the clock after the update has reached the message's release time. In the early branch, stepping leaves the pending entry and the store unchanged.</p>
+<p><strong>At or after release.</strong> The same lemma establishes that dispatch begins with an empty pending list and the old store. <code>dispatch_counterPhase</code> splits on the message variant and evaluates the generated handler. The first row reduces directly. In the second row, Lean checks the <code>Int32</code> equalities <code>1 - 1 = 0</code> for <code>ca</code> and <code>-1 + 1 = 0</code> for <code>cb</code>. Each handler posts its peer once. The ticket counter also advances exactly once, as shown by <code>dispatch_posts_one</code>. <a href="#r6">[6]</a></p>
+</section>
+<section class="page">
+<h2>5. Counter proof, any run length</h2>
+<p>Represent a finite prefix of the live run by a list of clock readings. Lean's <code>List.foldl</code> applies the same update to each reading, like Rust's <code>Iterator::fold</code>. The update also drains buffered output through <code>takeOutput</code>, which preserves the object store and the pending queue.</p>
+<pre>  induction times generalizing machine with
+  | nil =&gt; exact initial
+  | cons time times ih =&gt; exact ih _ (preserve machine time initial)</pre>
+<p class="caption">Listing 4. The induction inside <code>invariant_after_updates</code>. Here <code>initial</code> says the current machine satisfies the invariant. The induction hypothesis <code>ih</code> applies to the remaining readings starting from any machine satisfying it.</p>
+<p>With an empty list the machine is unchanged. With another reading, use the one-update proof to get the invariant for the successor, then apply the induction hypothesis to the remaining readings. Because the list is arbitrary, this proves safety at each update boundary of an arbitrarily long run.</p>
+<pre>theorem counter_bounds_after_updates
+    (env : Console) (startTime : Nat) (times : List Nat) :
+    let machine := times.foldl
+      (fun machine time =&gt; ((tickAt env time).run machine.takeOutput.2).2)
+      (boot env startTime)
+    let ca := machine.store.root__ca__count.toInt
+    let cb := machine.store.root__cb__count.toInt
+    (0 ≤ ca ∧ ca ≤ 1) ∧ (-1 ≤ cb ∧ cb ≤ 0) := by
+  have initial : counterPhase (boot env startTime) := ⟨_, rfl, rfl⟩
+  obtain ⟨entry, _, counts⟩ :=
+    invariant_after_updates env startTime times counterPhase initial
+      (fun machine time phase =&gt;
+        tickAt_counterPhase env time machine.takeOutput.2 phase)
+  dsimp only
+  rw [counts]
+  cases entry.message &lt;;&gt; decide</pre>
+<p class="caption">Listing 5. The range theorem, line-wrapped for the page. The conversion <code>toInt</code> states the inequalities on the mathematical signed values of the machine integers. <a href="#r6">[6]</a></p>
+<p>Read <code>:= by</code> as “the following commands construct a proof of this claim.” <code>rfl</code> closes an equality whose sides compute to the same term. <code>obtain</code> unpacks the invariant to get its message and store equality. <code>rw [counts]</code> replaces the store by the pair dictated by that message. <code>cases</code> enumerates the two generated variants, and <code>decide</code> checks the resulting constant inequalities in each branch. The kernel checks the resulting proof.</p>
+<p>The separate theorem <code>pendingCount_after_updates</code> proves exactly one pending message at these boundaries. The queue is empty just after the current tick is removed and has one entry again after its successor is posted. Progress still depends on the executor eventually dispatching released work.</p>
+</section>
+<section class="page">
+<h2>6. Reflex, from Return to Go</h2>
+<p>Timber's Reflex example measures reaction time. Its LeanCro port has a tester, a stopwatch, and a pseudo-random generator as fixed children. The host delivers Return to a statically named request and renders typed display cues. <a href="#r2">[2]</a></p>
+<pre>structure Controls where
+  enter : Request Unit
+
+reactive Reflex
+    (env : Environment) (timer : Ref Timer) (random : Ref Generator) :
+    Controls where
+  phase : Phase := .idle
+
+  enter : Request Unit := do
+    match phase with
+    | .idle =&gt;
+      let randomValue ← sync random.next
+      let delay := waitDuration randomValue
+      let message ← after delay Action do
+        sync timer.reset
+        env.display .go
+        phase := .counting
+      env.display .wait
+      phase := .waiting message
+    | .waiting message =&gt;
+      abort message
+      env.display .tooEarly
+      phase := .idle
+    | .counting =&gt;
+      let elapsed ← sync timer.sample
+      env.display (.result elapsed)
+      phase := .idle
+
+system ReflexSystem (env : Environment) where
+  root := Root env
+  input returnKey := root.reflex.enter</pre>
+<p class="caption">Listing 6. The tester and the input binding. The ordinary <code>match</code> selects a variant of <code>Phase</code>, much like matching on a Rust enum. The root declaration and other components are in <code>Reflex.lean</code>. <a href="#r6">[6]</a></p>
+<p>On the first Return the tester schedules a private Go action and remembers its ticket. A second Return while Waiting cancels that occurrence. When Go runs, it resets the stopwatch at the current time and sets the phase to Counting. The next Return samples the stopwatch.</p>
+<p>Tickets identify occurrences. Two attempts can schedule the same Go handler with different tickets. Cancelling the first attempt removes its entry while leaving the second occurrence distinguishable. The reference host gives a released timer priority over Return when their timestamps tie.</p>
+</section>
+<section class="page">
+<h2>7. Reflex proof, from a delay to an elapsed time</h2>
 <div class="theorem">
-<h3>Waiting-to-Counting theorem</h3>
-<p>Start from an Idle machine with an empty pending queue. Deliver Return and assume there is no intervening Return. In the zero-overhead model, the generated input handler enters Waiting immediately and queues a message with release <em>r</em>. An executor tick before <em>r</em> leaves the phase in Waiting. Dispatch at <em>r</em> enters Counting and resets the stopwatch at <em>r</em>. If <em>t<sub>w</sub></em> and <em>t<sub>c</sub></em> are the resulting Waiting and Counting times, then <em>2 s ≤ t<sub>c</sub> − t<sub>w</sub> &lt; 4 s</em>.</p>
+<h3>The checked claim</h3>
+<p>Start in Idle with an empty pending queue and deliver Return. With no intervening input, stepping before the Go release leaves the phase in Waiting. A step at the release enters Counting and resets the stopwatch at that time. The elapsed time from entering Waiting to entering Counting is at least two seconds and strictly less than four seconds in the reference model.</p>
 </div>
-<p>The Lean proof composes three facts. The generated input handler leaves the clock unchanged and creates the sole pending occurrence. The queue retains that occurrence before its release and dispatches it when stepped at release. The generated action sets the phase and the stopwatch timestamp without advancing the clock. Instantiating the arithmetic lemma for the sample produced by the generator yields the bound. The checked theorem is <code>ReflexExample.ideal_waiting_to_counting</code>. <a href="#r6">[6]</a></p>
-<p>The model also proves that a dequeued ticket already appears in the preceding enqueue history and that an aborted ticket is absent from the resulting pending queue. These are occurrence-level properties. The Reflex retry test uses two distinct tickets to check that dispatching the second round cannot be mistaken for dispatching the cancelled first round.</p>
+<p><strong>1. Symbolically execute the first Return.</strong> <code>entersWaiting</code> leaves the initial clock and seed symbolic. It fixes the mode to Idle and the queue to empty, then evaluates the generated request. For the sample <em>x</em> it computes, the proof obtains a singleton queue whose release is <em>r = t<sub>w</sub> + D(x)</em>. The phase stores that entry's ticket, and the clock is still <em>t<sub>w</sub></em>.</p>
+<p><strong>2. Prove the arithmetic for every sample.</strong> The remainder <code>x % 2000</code> is between zero and 1999. Hence <em>D(x)</em> ranges from 2,000,000 to 3,999,000 microseconds. The proof uses the range of the remainder for any natural sample, regardless of how the samples are distributed.</p>
+<pre>def waitDuration (sample : Nat) : Nat :=
+  seconds 2 + milliseconds (sample % 2000)
+
+theorem waitDuration_bounds (sample : Nat) :
+    seconds 2 ≤ waitDuration sample ∧ waitDuration sample &lt; seconds 4 := by
+  have remainder := Nat.mod_lt sample (by decide : 0 &lt; 2000)
+  unfold waitDuration seconds milliseconds
+  omega</pre>
+<p class="caption">Listing 7. The arithmetic lemma. <code>Nat</code> is the type of natural numbers. <code>unfold</code> expands the named definitions. <code>omega</code> proves the resulting integer inequalities from the remainder bound.</p>
+<p><strong>3. Split execution at the release boundary.</strong> At any earlier time, <code>step_before_release</code> leaves the machine unchanged after clock advancement, so the phase stays Waiting. At <em>r</em>, <code>step_ready</code> removes the queued entry and hands control to Go. The generated handler resets the stopwatch using the unchanged handler clock and sets Counting. <code>countsAtRelease</code> therefore gives both the Counting time and the stopwatch start time as <em>r</em>.</p>
+<p><strong>4. Substitute and conclude.</strong> The main theorem, <code>ideal_waiting_to_counting</code>, rewrites <em>t<sub>c</sub> − t<sub>w</sub></em> as <em>(t<sub>w</sub> + D(x)) − t<sub>w</sub> = D(x)</em>. The bounds from Listing 7 now apply to the elapsed interval. <a href="#r6">[6]</a></p>
+<pre>  have elapsed :
+      (tickAt env entry.release waiting).time - waiting.time =
+        waitDuration sample := by
+    change waiting.time = idle.time at waitingTime
+    rw [countingTime, waitingTime, release, Nat.add_sub_cancel_left]</pre>
+<p class="caption">Listing 8. The step that connects execution to arithmetic. <code>rw</code> substitutes the proved clock and release equalities, then uses cancellation of addition and subtraction on natural numbers.</p>
 </section>
 <section class="page">
-<h2>5. Prototype validation</h2>
-<p>The original artifact at revision <code>892ea9917f1e721c006ffcdfc21128732f6afc6b</code> uses Lean 4.36.0. Its build, 24 Lean test examples, and 13 compiler rejection cases passed. Positive checks cover typed payloads, heterogeneous wiring, static resource footprints, capture timing, cancellation, retry, and the timer/input tie. Rejection cases include wrong payload types, missing references, synchronous cycles, and an inline action that refers to an uncaptured local. The terminal program was exercised through an early press followed by a completed timed round. The listings use the revised surface syntax. <a href="#r6">[6]</a></p>
+<h2>8. What the proofs buy an RTIC backend</h2>
+<h3>Static storage</h3>
+<p>The POSIX prototype lowers a closed, straight-line subset of the generated Lean model to C handlers. Elaboration follows synchronous calls and counts sends to infer the capacity for that subset. The Lean queue generator uses the bound and the action signatures to emit a fixed array. The <code>AfterInt32</code> slot carries a handler and release time. <code>ArgI32Example</code> also carries an inline <code>Int32</code> argument. The counter proof separately establishes the capacity in the reference model.</p>
+<p>For a future application heap, the root layout comes from object state types and queued payload types. At idle, a collector could start at those roots and follow references into boxed data. The current native prototype uses inline values. Boxed data would need a backing-storage bound. The active message, handler stack, and temporaries also need accounting. The POSIX adapter's own memory stays outside the application-heap model.</p>
+<h3>Scheduling and priority ceilings</h3>
+<p>An RTIC hardware task can bind to the interrupt that delivers a LeanCro input. Software activations can use priority-level dispatchers. To calculate a resource ceiling, take the highest priority of an activation that may access the resource. The synchronous call graph supplies the candidate resource uses. Priorities still require a scheduling policy and information about arrivals, deadlines, execution time, and blocking. <a href="#r4">[4]</a> <a href="#r5">[5]</a></p>
+<p>A release constrains the earliest eligible dispatch. A deadline constrains completion. Timber represents both. The current LeanCro call graph records immediate and delayed sends as asynchronous edges, while the generated handlers preserve their different runtime effects. A scheduler model would need to retain the separate release and deadline information. <a href="#r1">[1]</a></p>
+<h3>Carrying the timing bound to hardware</h3>
+<p>Let <em>δ<sub>w</sub></em> be the time from scheduling Go to entering Waiting, and <em>δ<sub>c</sub></em> the time from the Go release to entering Counting. With an exact clock and an uncancelled round, the physical interval is <em>D + δ<sub>c</sub> − δ<sub>w</sub></em>. At the largest delay, preserving the strict four-second bound requires the net offset to be below one millisecond. At the smallest delay, keeping the two-second lower bound requires a nonnegative net offset. Clock quantization and drift would add further terms.</p>
+<p>A target proof would show how deployed activations, queue operations, and external observations correspond to the Lean model, then establish the platform timing and memory bounds. The current proofs establish those application-level claims inside the reference execution semantics.</p>
+</section>
+<section class="page">
+<h2>9. Reproducing the examples and proofs</h2>
+<p>The artifact uses Lean 4.36.0. Build the examples and inspect <code>Examples/AfterInt32Example.lean</code> for the queue and range proofs and <code>Examples/Reflex.lean</code> for the timer proof. The commands below also check compiler rejection cases, language-server behavior, and native output against the reference model. <a href="#r6">[6]</a></p>
 <pre>lake build
 lake env lean Tests/Reactive.lean
 lake env lean Tests/Reflex.lean
 python3 Tests/check_reactive.py
+python3 Tests/check_editor.py
+python3 Tests/check_native.py
+
+lake exe after-int32
+sh Backend/run-after-int32 --ticks 5
 lake exe reflex</pre>
-<p class="caption">Listing 4. Reproduction commands from the artifact root. The final command runs the interactive demonstration.</p>
-<p>The waiting-to-counting result is a kernel-checked theorem over the generated definitions. Its reported dependencies are Lean's standard <code>propext</code>, <code>Classical.choice</code>, and <code>Quot.sound</code>. Some executable regression checks use <code>native_decide</code>. The timing theorem uses symbolic reasoning over all admissible initial states and samples. The terminal run is a functional integration check. The model's timing result assumes dispatch exactly at release and a clock that stays fixed throughout each handler. Measured latency and target-level schedulability remain separate evaluation tasks.</p>
-
-<h2>6. Toward an RTIC backend</h2>
-<p>RTIC already takes declared tasks and resources to a single-core executable. Its hardware tasks bind to interrupt vectors, and its software tasks share dispatchers by static priority on supported targets. An embedded LeanCro backend could use these mechanisms after deriving or validating an assignment from an explicit task and timing model. A parameterless <code>Request Unit</code> bound to a device interrupt would provide a direct entry, while delayed actions would be released by a timer or software dispatcher. <a href="#r5">[5]</a></p>
-<p>For exclusive resources and a chosen static-priority policy, a resource ceiling is computed from the greatest priority among the tasks that may access that resource. The synchronous closure supplies a candidate access map. Timing requirements, execution bounds, arrival assumptions, blocking, and the target's available priority levels determine whether a priority assignment is admissible. A release delay such as Reflex's two-to-four-second window supplies one timing constraint. A schedulability analysis also needs execution and interference bounds. <a href="#r4">[4]</a> <a href="#r5">[5]</a></p>
-<p>The platform boundary must state how time is read, how interrupts release work, what cancellation means at the point of dispatch, and how object and message storage are allocated. Fixed object identities allow instance state to be laid out statically. Queue capacity and any dynamic data allocation still need explicit bounds or a defined allocator policy. Backend correspondence would relate observable events, including input, cue output, and cancellation, to those in the Lean model under those platform assumptions.</p>
-<p>Reflex illustrates a concrete timing obligation. If entering Waiting takes <em>δ<sub>w</sub></em> from the scheduling instant and entering Counting takes <em>δ<sub>c</sub></em> from release, then the deployed interval is <em>D + δ<sub>c</sub> − δ<sub>w</sub></em> under an exact clock and an uncancelled round. Preserving the model's strict upper bound for the largest sample requires the net delay to stay below one millisecond. At the smallest sample, preserving the lower bound requires a nonnegative net delay.</p>
-</section>
-<section class="page">
-<h2>7. Related work and open questions</h2>
-<p>Timber supplies the direct precedent for request/action interfaces, environment-driven startup, and timed messages. Its timing model assigns actions baselines and deadlines. The current LeanCro interpreter gives <code>after</code> a delay relative to the modeled clock at the send site, and fixes the object graph at elaboration. The distinction between an action's release time and a deadline for its completion will matter when mapping richer Timber-style timing constraints to a priority assignment. <a href="#r1">[1]</a></p>
-<p>Baker's Stack Resource Policy connects a task's potential resource use to preemption levels and blocking conditions. RTIC applies related ideas in a platform-aware task–resource execution model. LeanCro's proposed contribution at that boundary is the upstream analysis of an object program and a proof interface to its behavior. Priority synthesis, target dispatch, and verified correspondence between traces remain open. <a href="#r4">[4]</a> <a href="#r5">[5]</a></p>
-<p>Lean's elaboration system lets the prototype generate typed declarations while retaining access to its proof language. A stronger account would make the source semantics explicit and establish preservation from accepted surface programs to the generated model. It would also verify that recognized synchronous effects conservatively cover all reachable state accesses, including effects of separately defined helpers and platform operations. Those results would clarify the assumptions under which proof statements survive changes to the compiler or execution backend. <a href="#r3">[3]</a></p>
-
-<h2>8. Conclusion</h2>
-<p>Static object wiring gives a reactive Lean program concrete message targets and resource identities at elaboration. The current prototype shows that timed release, cancellation, generated handlers, and a causal trace can coexist with a kernel-checked application timing theorem. Reflex establishes the waiting interval in a zero-overhead execution model. A backend with a stated execution contract and checked resource assumptions would make it possible to connect that theorem to a bare-metal implementation.</p>
+<p class="caption">Listing 9. Run from the repository root. Stop the alternating counters with Ctrl+C. In Reflex, use Return to start and respond. An early Return exercises cancellation.</p>
+<p>A live run lets you inspect examples of the behavior. The theorems quantify over any finite update prefix for the counter and any idle initial machine with an empty queue for the Reflex round. Some executable regression checks use <code>native_decide</code>. The proofs discussed here use symbolic reasoning about the generated handlers and the reference executor.</p>
+<p>The two examples illustrate how an application proof can inform a backend. The counter proof supplies a queue capacity, while the Reflex proof separates release arithmetic from the work needed to bound physical response time. Both start with the same ingredients: concrete object identities and executable message handlers.</p>
 
 <h2>References</h2>
 <ol class="references">
-<li id="r1">A. P. Black, M. Carlsson, M. P. Jones, R. Kieburtz, and J. Nordlander. <em>Timber: A Programming Language for Real-Time Embedded Systems.</em> Technical report CSE 02-002, 2002. <a href="https://web.cecs.pdx.edu/~black/publications/Tech%20Report%2002-2002.pdf">Report</a>.</li>
+<li id="r1">A. P. Black, M. Carlsson, M. P. Jones, R. B. Kieburtz, and J. Nordlander. <em>Timber: A Programming Language for Real-Time Embedded Systems</em>. Portland State University, technical report 02-2002. <a href="https://web.cecs.pdx.edu/~black/publications/Tech%20Report%2002-2002.pdf">Report</a>.</li>
 <li id="r2">The Timber project. <em>Reflex</em>, in <em>Programming Examples</em>. Archived language website. <a href="https://archives.haskell.org/code.haskell.org/timber/web/index_examples.html">Examples index</a>.</li>
 <li id="r3">S. Ullrich and L. de Moura. “Beyond Notations: Hygienic Macro Expansion for Theorem Proving Languages.” <em>Logical Methods in Computer Science</em> 18(2), article 1, 2022. <a href="https://doi.org/10.46298/LMCS-18(2:1)2022">DOI</a>.</li>
 <li id="r4">T. P. Baker. “Stack-Based Scheduling of Realtime Processes.” <em>Real-Time Systems</em> 3, 67–99, 1991. <a href="https://doi.org/10.1007/BF00365393">DOI</a>.</li>
-<li id="r5">The RTIC project. <em>Real-Time Interrupt-driven Concurrency, RTIC v2 Book</em>. <a href="https://rtic.rs/2/book/en/">Preface</a>, <a href="https://rtic.rs/2/book/en/by-example/hardware_tasks.html">Hardware tasks</a>, and <a href="https://rtic.rs/2/book/en/by-example/software_tasks.html">Software tasks and spawn</a>. Accessed 7 December 2026.</li>
-<li id="r6">LeanCro. Prototype source and reproducibility tests, revision <code>892ea99</code>, 2026. <a href="https://github.com/perlindgren/lean_cro/tree/892ea9917f1e721c006ffcdfc21128732f6afc6b">Source snapshot</a> and <a href="https://github.com/perlindgren/lean_cro/blob/892ea9917f1e721c006ffcdfc21128732f6afc6b/Examples/Reflex.lean#L170">timing theorem</a>.</li>
+<li id="r5">The RTIC project. <em>Real-Time Interrupt-driven Concurrency, RTIC v2 Book</em>. <a href="https://rtic.rs/2/book/en/by-example/hardware_tasks.html">Hardware tasks</a> and <a href="https://rtic.rs/2/book/en/by-example/software_tasks.html">Software tasks and spawn</a>.</li>
+<li id="r6">LeanCro. Prototype at revision <code>6239e68</code>, 2026. <a href="https://github.com/perlindgren/lean_cro/tree/6239e684f0a966ea240521c050401b86b315c6d2">Source snapshot</a>, <a href="https://github.com/perlindgren/lean_cro/blob/6239e684f0a966ea240521c050401b86b315c6d2/Examples/AfterInt32Example.lean#L174">counter theorem</a>, and <a href="https://github.com/perlindgren/lean_cro/blob/6239e684f0a966ea240521c050401b86b315c6d2/Examples/Reflex.lean#L169">Reflex theorem</a>.</li>
 </ol>
 </section>
 </article>

@@ -12,7 +12,8 @@ private def waitUntil (release : Nat) : IO Nat := do
     IO.sleep (min remainingMs 1000).toUInt32
 
 def run (boot : Console → Nat → Machine Store Message)
-    (tickAt : Console → Nat → Execution Store Message Unit) : IO Unit := do
+    (tickAt : Console → Nat → Execution Store Message Unit)
+    (onIdle : IO Unit := pure ()) : IO Unit := do
   let stdout ← IO.getStdout
   let env := Console.capture
   let mut machine := boot env ((← IO.monoNanosNow) / 1000)
@@ -21,6 +22,7 @@ def run (boot : Console → Nat → Machine Store Message)
     for line in lines do
       stdout.putStrLn line
     stdout.flush
+    onIdle
     let some release := next.nextRelease | break
     let time ← waitUntil release
     machine := ((tickAt env time).run next).2

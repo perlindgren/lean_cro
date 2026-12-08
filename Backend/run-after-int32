@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+exec sh Backend/run-native Examples.AfterInt32Example AfterInt32Example.Counters "1 2" "$@"

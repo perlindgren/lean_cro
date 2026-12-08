@@ -66,7 +66,27 @@ The example supplies `Console.capture` and prints the captured lines from the ho
 
 Run [AfterExample](Examples/AfterExample.lean) with `lake exe after`. Startup queues the first tick. Each counter then schedules its peer's tick one second later. The host waits on a monotonic clock and prints the output as each tick completes. Press Ctrl+C to stop.
 
-Run [AfterInt32Example](Examples/AfterInt32Example.lean) with `lake exe after-int32` for the same example with signed 32-bit counter state.
+Run [AfterInt32Example](Examples/AfterInt32Example.lean) with `lake exe after-int32` for the same example with signed 32-bit counter state. The runner reports a snapshot of the main mimalloc heap to standard error after startup and each completed tick. `blocks` sums each area's used block count. `usable_bytes` weights that count by the area's block size. The totals include host and runtime allocations in the same heap.
+
+## Native POSIX backend
+
+Run `sh Backend/run-after-int32` to build the native prototype with Python 3 and a C compiler. The elaborator exports resolved objects, handlers, and sends as `backendIR`. The backend emits C handlers and static object state. A separate Lean generator emits the queue operations and slot layout. The POSIX adapter supplies timing and terminal output. The executable links the platform C runtime, and the Lean runtime stays on the build and reference-model side. The native path has been exercised on Linux and uses POSIX APIs for macOS.
+
+Use `sh Backend/run-after-int32 --ticks N` for a finite run without wall-clock waits. Compare its output with `lake env lean --run Backend/AfterInt32.lean N`, which runs the Lean reference model. For other modules use `sh Backend/run-native MODULE QUALIFIED_SYSTEM "NUMERIC_INPUTS" --ticks N`. Supply space-separated numeric inputs in declaration order. The native subset supports literal-initialized `Int32` state, handlers with at most one `Int32` argument, and the straight-line operations used by the counter. External input ports, larger payloads, and general Lean expressions require further lowering.
+
+[Queue.lean](Backend/Queue.lean) defines the selection rules used by the Lean queue model and generates the native queue operations. The elaborator follows synchronous calls and counts sends with multiplicity. For the closed straight-line native subset, it assigns each pending action a weight sufficient to cover the messages it can post. Startup determines the initial budget, and dispatch can only preserve or reduce that budget. The native compiler validates the subset before the queue generator uses the inferred capacity. A system without an inferred finite bound is rejected by the native build.
+
+The generated queue selects the earliest release and uses slot order for ties. An inferred capacity of zero uses a one-element backing array for portable C. Both counter examples infer one slot. The generator also reads the elaborated action signatures. It omits payload storage if all actions are parameterless, and includes one 32-bit field if any action carries an `Int32`.
+
+[ArgI32Example](Examples/ArgI32Example.lean) passes an `Int32` amount through every delayed tick. Run it on the Lean host with `lake exe arg-i32` or run five native ticks with `sh Backend/run-native Examples.ArgI32Example ArgI32Example.Counters "1 2 3" --ticks 5`. The inputs are the two counter IDs and the amount.
+
+The queue proof in [AfterInt32Example](Examples/AfterInt32Example.lean) gives one pending message at each reference runner boundary. Its range proof gives `0 ≤ ca ≤ 1` and `-1 ≤ cb ≤ 0`. The native bound inference is a separate analysis of the supported straight-line handlers. End-to-end proof of the native lowering remains open.
+
+### Allocation and root layout
+
+At idle, a future application-heap collector would start from the static object state and the occupied message slots, including delayed messages. Elaboration knows the object fields and action payload types. Their runtime values determine which heap objects actually remain reachable. A boxed payload would reserve space for a reference in the slot and need a separate bound for its backing storage.
+
+The native subset currently uses inline values and statically allocated application storage. It has no application heap or collector. POSIX and libc allocations are outside that storage model. The heap numbers from `lake exe after-int32` describe the separate stock Lean host, including its logging, instrumentation, and runtime allocations.
 
 ## Reflex reaction timer
 
@@ -105,6 +125,7 @@ lake env lean Tests/Reactive.lean
 lake env lean Tests/Reflex.lean
 python3 Tests/check_reactive.py
 python3 Tests/check_editor.py
+python3 Tests/check_native.py
 ```
 
 `import LeanCro` loads the new DSL. For older scratch examples, build the original prototype with `lake build LeanCro.Reactive` and import `LeanCro.Reactive` explicitly.

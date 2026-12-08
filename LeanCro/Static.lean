@@ -538,6 +538,31 @@ private def orderOperations (model : Compilation) (edges : Array Edges) :
     order := order.push index
   return order
 
+/-- Bound a closed, straight-line native program using a weight per queued action.
+    The native compiler checks the straight-line restriction before using this bound. -/
+private def nativeQueueCapacity (startup : Nat) (order : Array Nat) (edges : Array Edges) :
+    Option Nat := Id.run do
+  let mut sends : Array (Array Nat) := Array.replicate edges.size #[]
+  for index in order do
+    let outgoing := edges[index]!.foldl (fun acc (target, kind) =>
+      if kind == .sync then acc ++ sends[target]! else acc.push target) #[]
+    sends := sends.set! index outgoing
+  let mut reachable := sends[startup]!.toList.eraseDups.toArray
+  for _ in [:edges.size] do
+    for action in reachable do
+      for target in sends[action]! do
+        unless reachable.contains target do reachable := reachable.push target
+  let weightOf (weights : Array Nat) (actions : Array Nat) :=
+    actions.foldl (fun sum action => sum + weights[action]!) 0
+  let mut weights := Array.replicate edges.size 1
+  for _ in [:reachable.size] do
+    let previous := weights
+    for action in reachable do
+      weights := weights.set! action (max 1 (weightOf previous sends[action]!))
+  if reachable.all (fun action => weightOf weights sends[action]! ≤ weights[action]!) then
+    return some (weightOf weights sends[startup]!)
+  return none
+
 private def compileStore (model : Compilation)
     (inputs : Array (TSyntax ``Lean.Parser.Term.bracketedBinderF)) :
     CommandElabM (Array Command) := do
@@ -690,7 +715,7 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
   let bindings ← ports.mapM (resolveInput model)
   distinct (bindings.map InputBinding.port ++
     #[mkIdent `initial, mkIdent `start, mkIdent `run, mkIdent `dispatch, mkIdent `model,
-      mkIdent `Store, mkIdent `Message])
+      mkIdent `Store, mkIdent `Message, mkIdent `backendIR])
   let some startup := operations.findIdx? (fun operation =>
       operation.owner == 0 && operation.signature.name.getId == `run &&
       operation.signature.kind == .sync && operation.signature.arguments.isEmpty)
@@ -719,6 +744,39 @@ private def compileModel (model : Compilation) (startup : Nat) (edges : Array Ed
   commands := commands ++ (← compileScheduler model startup inputBinders inputTerms)
   commands := commands ++ (← compileInputs bindings inputBinders inputTerms)
   commands := commands.push (← compileModel model startup edges bindings)
+  let termText (term : Term) : CommandElabM Json := do
+    return toJson ((← liftCoreM <| Lean.PrettyPrinter.ppTerm term).pretty)
+  let objects ← model.objects.mapM fun object => do
+    let fields ← object.declaration.template.fields.mapM fun field => do
+      return Json.mkObj [("name", toJson field.name.getId.toString),
+        ("type", ← termText field.type), ("initial", ← termText field.initial)]
+    let arguments := object.arguments.map fun (name, binding) =>
+      let target := match binding with
+        | .reference index => ("object", toJson index)
+        | .input index => ("input", toJson index)
+      Json.mkObj [("name", toJson name.toString), target]
+    return Json.mkObj [("path", toJson object.declaration.path.toString),
+      ("fields", toJson fields), ("arguments", toJson arguments)]
+  let exportedOperations ← model.operations.mapIdxM fun i operation => do
+    let arguments ← operation.handler.binders.mapM fun (binder, type) => do
+      return Json.mkObj [("name", toJson binder.getId.toString), ("type", ← termText type)]
+    let exportedEdges := edges[i]!.map fun (target, kind) =>
+      Json.mkObj [("target", toJson target), ("async", toJson (kind == CallKind.async))]
+    return Json.mkObj [("owner", toJson operation.owner),
+      ("name", toJson operation.signature.name.getId.toString),
+      ("action", toJson (operation.signature.kind == .async)),
+      ("arguments", toJson arguments), ("result", ← termText operation.signature.result),
+      ("body", ← termText operation.handler.body), ("lowered", ← termText bodies[i]!),
+      ("edges", toJson exportedEdges)]
+  let inputs ← inputs.mapM fun (name, type) => do
+    return Json.mkObj [("name", toJson name.getId.toString), ("type", ← termText type)]
+  let ports := bindings.map fun binding =>
+    Json.mkObj [("name", toJson binding.port.getId.toString), ("operation", toJson binding.operation)]
+  let capacity := if ports.isEmpty then nativeQueueCapacity startup order edges else none
+  let serialized := (Json.mkObj [("version", toJson (1 : Nat)), ("objects", toJson objects),
+    ("operations", toJson exportedOperations), ("inputs", toJson inputs), ("ports", toJson ports),
+    ("startup", toJson startup), ("queueCapacity", toJson capacity)]).compress
+  commands := commands.push (← `(command| def $(mkIdent `backendIR) : String := $(stringTerm serialized)))
   commands := commands.push (← `(command| end $name))
   elabCommand (mkNullNode (commands.map TSyntax.raw))
 

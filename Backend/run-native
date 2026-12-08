@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ "$#" -lt 3 ]; then
+    echo "usage: sh Backend/run-native MODULE SYSTEM NUMERIC_INPUTS [--ticks N]" >&2
+    exit 2
+fi
+module=$1
+system=$2
+inputs=$3
+shift 3
+case "$module:$system" in
+    *[!A-Za-z0-9_.:]*) echo "invalid module or system name" >&2; exit 2 ;;
+esac
+lake build "$module" >&2
+mkdir -p .lake/build/backend
+work=$(mktemp -d .lake/build/backend/native.XXXXXXXX)
+trap 'rm -f "$work/program.json" "$work/native_generated.h" "$work/queue_generated.h" "$work/program"; rmdir "$work"' EXIT
+if ! printf 'import %s\n#eval IO.println %s.backendIR\n' "$module" "$system" |
+    lake env lean --stdin > "$work/program.json"; then
+    cat "$work/program.json" >&2
+    exit 1
+fi
+# Validate the native subset before using the elaborator's straight-line send bound.
+set -f
+python3 Backend/compile_native.py $inputs < "$work/program.json" > "$work/native_generated.h"
+if ! lake env lean --run Backend/Queue.lean "$work/program.json" > "$work/queue_generated.h"; then
+    cat "$work/queue_generated.h" >&2
+    exit 1
+fi
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I "$work" Backend/native.c -o "$work/program"
+"$work/program" "$@"
