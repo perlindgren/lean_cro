@@ -11,6 +11,7 @@
 #include "queue_generated.h"
 
 static uint64_t now_us;
+static uint64_t baseline_us;
 
 static bool read_clock(uint64_t *time) {
     struct timespec now;
@@ -21,11 +22,11 @@ static bool read_clock(uint64_t *time) {
 }
 
 void post(void (*target)(uint32_t), uint64_t delay_us, uint32_t payload) {
-    if (delay_us > UINT64_MAX - now_us) {
+    if (delay_us > UINT64_MAX - baseline_us) {
         fputs("native backend: release time overflow\n", stderr);
         exit(1);
     }
-    if (!queue_enqueue(target, now_us + delay_us, payload)) {
+    if (!queue_enqueue(target, baseline_us + delay_us, payload)) {
         fputs("native backend: pending queue full\n", stderr);
         exit(1);
     }
@@ -67,6 +68,7 @@ int main(int argc, char **argv) {
         perror("clock_gettime");
         return 1;
     }
+    baseline_us = now_us;
     startup();
     fflush(stdout);
     while (!virtual_time || ticks != 0) {
@@ -92,6 +94,7 @@ int main(int argc, char **argv) {
             }
         }
         struct queue_entry entry = queue_take(slot);
+        baseline_us = entry.release;
         queue_dispatch(entry);
         fflush(stdout);
         if (virtual_time)

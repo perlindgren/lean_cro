@@ -138,14 +138,14 @@ private theorem entersWaiting (env : Environment) (idle : HostState)
       waiting.pending = [entry] ∧ entry.message = .action_5 ∧
       entry.release = idle.time + waitDuration sample := by
   cases idle
-  rename_i store time pending nextId history proof
+  rename_i store time pending nextId history proof window fault
   rcases store with ⟨started, seed, mode⟩
   change mode = .idle at phase
   change pending = [] at empty
   subst mode pending
   let sample := ((nextSeed seed) >>> 32).toNat
   let ticket : Ticket := ⟨nextId, ⟨"root.reflex", "enter.action1"⟩⟩
-  exact ⟨rfl, ⟨ticket, .action_5, time + waitDuration sample⟩, sample, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, ⟨ticket, .action_5, time + waitDuration sample, none⟩, sample, rfl, rfl, rfl, rfl⟩
 
 private theorem countsAtRelease (env : Environment) (waiting : HostState)
     (entry : Pending ReflexSystem.Message) (pending : waiting.pending = [entry])
@@ -158,10 +158,14 @@ private theorem countsAtRelease (env : Environment) (waiting : HostState)
   have ready : entry.release ≤ advanced.time := by simp [advancedTime]
   obtain ⟨beforeHandler, stepResult, beforeTime⟩ :=
     step_ready (ReflexSystem.dispatch env) advanced entry [] pending ready
-  have countingState : tickAt env entry.release waiting = ((ReflexSystem.dispatch env entry.message).run beforeHandler).2 := by
+  have countingState : tickAt env entry.release waiting =
+      ((dispatchPending (ReflexSystem.dispatch env) entry).run beforeHandler).2 := by
     change ((step (ReflexSystem.dispatch env)).run advanced).2 = _
     rw [stepResult]
-  rw [countingState, message]
+  rw [countingState]
+  cases entry
+  simp only at message
+  subst_vars
   exact ⟨rfl, beforeTime.trans advancedTime, beforeTime.trans advancedTime⟩
 
 /-- With zero overhead and no intervening Return, an idle round enters Waiting immediately,

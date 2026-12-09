@@ -5,30 +5,30 @@ namespace CRO
 structure Method where
   object : String
   name : String
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, Inhabited, Lean.ToExpr
 
 inductive CallKind where
   | sync
   | async
-  deriving Repr, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited, Lean.ToExpr
 
 structure Call where
   caller : Method
   callee : Method
   kind : CallKind
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, Lean.ToExpr
 
 structure ObjectInfo where
   name : String
   implementation : String
   links : List (String × String)
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, Lean.ToExpr
 
 structure MethodInfo where
   method : Method
   kind : CallKind
   stateful : Bool
-  deriving Repr, DecidableEq
+  deriving Repr, DecidableEq, Inhabited, Lean.ToExpr
 
 structure Model where
   objects : List ObjectInfo
@@ -36,24 +36,83 @@ structure Model where
   calls : List Call
   startup : Method
   inputs : List (String × Method) := []
-  deriving Repr
+  deriving Repr, Lean.ToExpr
 
-private def synchronousMethods (calls : List Call) : Nat → List Method → List Method → List Method
+private def reachableMethods (calls : List Call) : Nat → List Method → List Method → List Method
   | 0, _, visited => visited
   | _, [], visited => visited
   | fuel + 1, frontier, visited =>
     let visited := frontier ++ visited
     let next := calls.filterMap fun edge =>
-      if edge.kind == .sync && frontier.contains edge.caller && !visited.contains edge.callee then
+      if frontier.contains edge.caller && !visited.contains edge.callee then
         some edge.callee
       else none
-    synchronousMethods calls fuel next.eraseDups visited
+    reachableMethods calls fuel next.eraseDups visited
 
 /-- The conservative object-state footprint, following synchronous calls only. -/
 def Model.resources (model : Model) (entry : Method) : List String :=
-  let reachable := synchronousMethods model.calls model.methods.length [entry] []
+  let reachable := reachableMethods (model.calls.filter (·.kind == .sync)) model.methods.length [entry] []
   (model.methods.filterMap fun info =>
     if info.stateful && reachable.contains info.method then some info.method.object else none).eraseDups
+
+/-- The relative deadline in microseconds that determines a task's static preemption level. -/
+inductive TaskDeadline where
+  | finite (microseconds : Nat)
+  | infinite
+  | unresolved
+  deriving Repr, DecidableEq, Lean.ToExpr
+
+inductive TaskKind where
+  | startup
+  | input (port : String)
+  | message
+  deriving Repr, DecidableEq, Lean.ToExpr
+
+structure SRPTask where
+  kind : TaskKind
+  entry : Method
+  deadline : TaskDeadline
+  /-- Larger numbers denote higher priorities. Zero denotes startup, before dispatch begins. -/
+  priority : Nat
+  resources : List String
+  deriving Repr, DecidableEq, Lean.ToExpr
+
+structure SRPPlan where
+  tasks : List SRPTask
+  /-- Each resource's ceiling is the highest priority of a task that can claim it. -/
+  ceilings : List (String × Nat)
+  deriving Repr, DecidableEq, Lean.ToExpr
+
+/-- Build the SRP task and ceiling tables or report message handlers with unresolved deadlines. -/
+def Model.analyzeSRP (model : Model) (sends : List (Method × Method × TaskDeadline)) :
+    Except (List Method) SRPPlan := do
+  let roots := model.startup :: model.inputs.map Prod.snd
+  let reachable := reachableMethods model.calls model.methods.length roots []
+  let messages := (sends.filterMap fun (source, target, deadline) =>
+    if reachable.contains source then some (target, deadline) else none).eraseDups
+  let unresolved := messages.filterMap fun (target, deadline) =>
+    if deadline == .unresolved then some target else none
+  unless unresolved.isEmpty do
+    throw unresolved
+  let deadlines := (messages.filterMap fun (_, deadline) =>
+    match deadline with
+    | .finite duration => some duration
+    | _ => none).eraseDups
+  let hasInfinite := !model.inputs.isEmpty || messages.any (fun (_, deadline) => deadline == .infinite)
+  let task (kind : TaskKind) (entry : Method) (deadline : TaskDeadline) : SRPTask :=
+    let priority := if kind == .startup then 0 else
+      match deadline with
+      | .finite duration => 1 + hasInfinite.toNat + (deadlines.filter (duration < ·)).length
+      | _ => 1
+    ⟨kind, entry, deadline, priority, model.resources entry⟩
+  let tasks := task .startup model.startup .infinite ::
+    (model.inputs.map fun (port, entry) => task (.input port) entry .infinite) ++
+    (messages.map fun (entry, deadline) => task .message entry deadline)
+  let ceilings := model.objects.filterMap fun object =>
+    let claiming := tasks.filter fun task => task.kind != .startup && task.resources.contains object.name
+    if claiming.isEmpty then none
+    else some (object.name, claiming.foldl (fun ceiling task => max ceiling task.priority) 0)
+  return ⟨tasks, ceilings⟩
 
 structure Ticket where
   id : Nat
@@ -74,7 +133,24 @@ inductive Event where
 structure Pending (Message : Type) where
   ticket : Ticket
   message : Message
+  /-- Absolute baseline, in microseconds. -/
   release : Nat
+  /-- Completion deadline relative to the baseline. None represents infinity. -/
+  relativeDeadline : Option Nat := none
+
+def Pending.absoluteDeadline (entry : Pending Message) : Option Nat :=
+  entry.relativeDeadline.map (entry.release + ·)
+
+structure Window where
+  baseline : Nat
+  relativeDeadline : Option Nat
+
+/-- A send whose finite absolute deadline precedes its parent’s finite deadline. -/
+structure DeadlineError where
+  target : Method
+  parent : Nat
+  child : Nat
+  deriving Repr, DecidableEq
 
 structure Machine (State Message : Type) where
   private mk ::
@@ -86,9 +162,12 @@ structure Machine (State Message : Type) where
   /-- Newest event first. Use `trace` to read in execution order. -/
   private history : List Event
   private pendingWasQueued : ∀ entry ∈ pending, .queued entry.ticket ∈ history
+  activeWindow : Option Window := none
+  /-- The first deadline violation encountered during execution. -/
+  deadlineError : Option DeadlineError := none
 
 def Machine.initial (store : State) : Machine State Message :=
-  ⟨store, 0, [], 0, [], by simp⟩
+  ⟨store, 0, [], 0, [], by simp, none, none⟩
 
 def Machine.trace (machine : Machine State Message) : List Event :=
   machine.history.reverse
@@ -155,10 +234,15 @@ def observe (method : Method) (handler : Execution State Message α) : Execution
   modify (·.record (.returned method))
   return result
 
+private def withWindow (window : Window) (handler : Execution State Message Unit) :
+    Execution State Message Unit := fun machine =>
+  let (_, next) := handler.run { machine with activeWindow := some window }
+  ((), { next with activeWindow := machine.activeWindow })
+
 def receiveInput (port : String) (handler : Execution State Message Unit) :
     Execution State Message Unit := do
   modify fun machine => machine.record (.input port machine.time)
-  handler
+  withWindow ⟨(← now), none⟩ handler
 
 private def insertPending (item : Pending Message) : List (Pending Message) → List (Pending Message)
   | [] => [item]
@@ -173,12 +257,22 @@ private theorem mem_insertPending (item candidate : Pending Message) (pending : 
     simp only [insertPending]
     split <;> simp [ih, or_left_comm]
 
-private def enqueueWithDelay (delay : Nat) (target : Method) (message : Message) :
-    Execution State Message Ticket := fun machine => Id.run do
+private def Machine.baseline (machine : Machine State Message) : Nat :=
+  (machine.activeWindow.map Window.baseline).getD machine.time
+
+private def enqueueWithDelay (delay : Nat) (deadline : Option Nat)
+    (target : Method) (message : Message) :
+    Execution State Message (Ticket × Bool) := fun machine => Id.run do
   let ticket : Ticket := ⟨machine.nextId, target⟩
-  let release := machine.time + delay
-  let entry : Pending Message := ⟨ticket, message, release⟩
-  return (ticket, {
+  let release := machine.baseline + delay
+  let entry : Pending Message := ⟨ticket, message, release, deadline⟩
+  let parentDeadline := machine.activeWindow.bind fun window =>
+    window.relativeDeadline.map (window.baseline + ·)
+  if let (some child, some parent) := (entry.absoluteDeadline, parentDeadline) then
+    if child < parent then
+      let error := machine.deadlineError.orElse fun () => some ⟨target, parent, child⟩
+      return ((ticket, false), { machine with nextId := machine.nextId + 1, deadlineError := error })
+  return ((ticket, true), {
     machine with
     pending := insertPending entry machine.pending
     nextId := machine.nextId + 1
@@ -192,13 +286,22 @@ private def enqueueWithDelay (delay : Nat) (target : Method) (message : Message)
   })
 
 def enqueue (target : Method) (message : Message) : Execution State Message Unit := do
-  let _ ← enqueueWithDelay 0 target message
+  let _ ← enqueueWithDelay 0 none target message
   pure ()
 
-def schedule (delay : Nat) (target : Method) (message : Message) : Execution State Message Ticket := do
-  let ticket ← enqueueWithDelay delay target message
-  modify fun machine => machine.record (.scheduled ticket (machine.time + delay))
+/-- Preserve the identity of a finite-deadline send site for elaboration. -/
+@[inline] def sendDeadline (_site : Nat) (duration : Nat) : Nat :=
+  duration
+
+def scheduleWithDeadline (delay : Nat) (deadline : Option Nat) (target : Method)
+    (message : Message) : Execution State Message Ticket := do
+  let (ticket, accepted) ← enqueueWithDelay delay deadline target message
+  if accepted then
+    modify fun machine => machine.record (.scheduled ticket (machine.baseline + delay))
   return ticket
+
+def schedule (delay : Nat) (target : Method) (message : Message) : Execution State Message Ticket :=
+  scheduleWithDeadline delay none target message
 
 private def Machine.cancel (machine : Machine State Message) (ticket : Ticket) :
     Machine State Message :=
@@ -255,11 +358,15 @@ theorem dequeued_was_queued (machine : Machine State Message) (entry : Pending M
       exact List.mem_cons_self
     · contradiction
 
+def dispatchPending (dispatch : Message → Execution State Message Unit) (entry : Pending Message) :
+    Execution State Message Unit :=
+  withWindow ⟨entry.release, entry.relativeDeadline⟩ (dispatch entry.message)
+
 def step (dispatch : Message → Execution State Message Unit) : Execution State Message Bool := do
   match ← dequeue with
   | none => return false
   | some entry =>
-    dispatch entry.message
+    dispatchPending dispatch entry
     return true
 
 /-- A released queue head is dispatched without advancing the clock before the handler. -/
@@ -267,7 +374,7 @@ theorem step_ready (dispatch : Message → Execution State Message Unit)
     (machine : Machine State Message) (entry : Pending Message) (rest : List (Pending Message))
     (pending : machine.pending = entry :: rest) (ready : entry.release ≤ machine.time) :
     ∃ beforeHandler : Machine State Message,
-      (step dispatch).run machine = (true, ((dispatch entry.message).run beforeHandler).2) ∧
+      (step dispatch).run machine = (true, ((dispatchPending dispatch entry).run beforeHandler).2) ∧
       beforeHandler.time = machine.time := by
   have outcome : (dequeue.run machine).1 = some entry ∧ (dequeue.run machine).2.time = machine.time := by
     unfold StateT.run dequeue
@@ -305,6 +412,7 @@ def drain (dispatch : Message → Execution State Message Unit) :
     Nat → Execution State Message Nat
   | 0 => pure 0
   | fuel + 1 => do
+    if (← get).deadlineError.isSome then return 0
     if ← step dispatch then return 1 + (← drain dispatch fuel)
     else return 0
 

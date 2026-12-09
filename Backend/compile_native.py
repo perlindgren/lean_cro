@@ -26,6 +26,8 @@ def compile_program(program, values):
             require(-(2**31) <= value < 2**31, "Int32 input out of range")
     fields = {}
     for obj in program["objects"]:
+        require(not any("constant" in argument for argument in obj["arguments"]),
+                "named constant constructor arguments are not supported by the native backend")
         for field in obj["fields"]:
             name = obj["path"].replace(".", "__") + "__" + field["name"]
             require(field["type"] == "Int32" and re.fullmatch(r"-?\d+", field["initial"]),

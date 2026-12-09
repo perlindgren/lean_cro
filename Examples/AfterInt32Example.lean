@@ -61,14 +61,15 @@ theorem boot_posts_one (env : Console) (time : Nat) :
   ⟨rfl, rfl⟩
 
 -- The ticket counter advances once per enqueue, including delayed sends.
-private theorem dispatch_posts_one (env : Console) (message : Counters.Message)
+private theorem dispatch_posts_one (env : Console) (entry : Pending Counters.Message)
     (machine : HostState) (empty : machine.pending = []) :
-    let next := ((Counters.dispatch env 1 2 message).run machine).2
+    let next := ((dispatchPending (Counters.dispatch env 1 2) entry).run machine).2
     next.pendingCount = 1 ∧ next.nextId = machine.nextId + 1 := by
   cases machine
-  rename_i store time pending nextId history queued
+  rename_i store time pending nextId history queued window fault
   change pending = [] at empty
   subst pending
+  rcases entry with ⟨ticket, message, release, deadline⟩
   cases message <;> exact ⟨rfl, rfl⟩
 
 private theorem tickAt_singleton (env : Console) (time : Nat) (machine : HostState)
@@ -77,7 +78,7 @@ private theorem tickAt_singleton (env : Console) (time : Nat) (machine : HostSta
     (next.pending = [entry] ∧ next.store = machine.store) ∨
       ∃ beforeHandler : HostState,
         beforeHandler.pending = [] ∧ beforeHandler.store = machine.store ∧
-        next = ((Counters.dispatch env 1 2 entry.message).run beforeHandler).2 := by
+        next = ((dispatchPending (Counters.dispatch env 1 2) entry).run beforeHandler).2 := by
   let advanced := ((advanceTo time).run machine).2
   have advancedSingleton : advanced.pending = [entry] := singleton
   let next := ((step (Counters.dispatch env 1 2)).run advanced).2
@@ -114,7 +115,7 @@ theorem tickAt_pendingCount (env : Console) (time : Nat) (machine : HostState)
     ⟨beforeHandler, empty, _, dispatched⟩
   · simp [Machine.pendingCount, waiting]
   · rw [dispatched]
-    exact (dispatch_posts_one env entry.message beforeHandler empty).1
+    exact (dispatch_posts_one env entry beforeHandler empty).1
 
 private theorem invariant_after_updates (env : Console) (startTime : Nat) (times : List Nat)
     (invariant : HostState → Prop) (initial : invariant (boot env startTime))
@@ -143,15 +144,16 @@ private def counterPhase (machine : HostState) : Prop :=
   ∃ entry : Pending Counters.Message,
     machine.pending = [entry] ∧ machine.store = countsBeforeTick entry.message
 
-private theorem dispatch_counterPhase (env : Console) (message : Counters.Message)
+private theorem dispatch_counterPhase (env : Console) (entry : Pending Counters.Message)
     (machine : HostState) (empty : machine.pending = [])
-    (store : machine.store = countsBeforeTick message) :
-    counterPhase (((Counters.dispatch env 1 2 message).run machine).2) := by
+    (store : machine.store = countsBeforeTick entry.message) :
+    counterPhase (((dispatchPending (Counters.dispatch env 1 2) entry).run machine).2) := by
   cases machine
-  rename_i fields time pending nextId history queued
+  rename_i fields time pending nextId history queued window fault
   change pending = [] at empty
-  change fields = countsBeforeTick message at store
+  change fields = countsBeforeTick entry.message at store
   subst pending fields
+  rcases entry with ⟨ticket, message, release, deadline⟩
   cases message with
   | action_4 => exact ⟨_, rfl, rfl⟩
   | action_8 =>
@@ -168,7 +170,7 @@ private theorem tickAt_counterPhase (env : Console) (time : Nat) (machine : Host
     ⟨beforeHandler, empty, store, dispatched⟩
   · exact ⟨entry, waiting, store.trans counts⟩
   · rw [dispatched]
-    exact dispatch_counterPhase env entry.message beforeHandler empty (store.trans counts)
+    exact dispatch_counterPhase env entry beforeHandler empty (store.trans counts)
 
 /-- In every live runner state, ca is between 0 and 1 and cb is between -1 and 0. -/
 theorem counter_bounds_after_updates (env : Console) (startTime : Nat) (times : List Nat) :

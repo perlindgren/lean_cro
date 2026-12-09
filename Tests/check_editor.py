@@ -68,6 +68,11 @@ async def check_navigation(client):
         ("Reflex", "random.next", "Request Nat", "Reflex", "next : Request Nat"),
         ("Reflex", "root.reflex.enter", "enter : Request Unit", "Reflex", "enter : Request Unit := do"),
         ("PointExample", "friend.increase", "Request Unit", "AmountCounter", "increase : Int →"),
+        ("SharedResourceExample", "    a1", "a1 : Request Unit", "SharedResourceExample", "a1 : Request Unit := do"),
+        ("SharedResourceExample", "peer.a1", "Request Unit", "SharedResourceExample", "a1 : Request Unit"),
+        ("SharedResourceExample", "b.b1", "b1 : Request Unit", "SharedResourceExample", "b1 : Request Unit := do"),
+        ("TimedActionsExample", "peer.a1", "Action", "TimedActionsExample", "a1 : Action"),
+        ("TimedActionsExample2", "peer.a1", "Nat → Action", "TimedActionsExample2", "a1 : Nat → Action"),
     ]
     documents = {}
     for source, marker, signature, target, declaration in checks:
@@ -107,6 +112,34 @@ async def check_formatting(client):
     assert ": Counter where" in formatted
     assert "after (seconds 1) friend.tick" in formatted
     assert "where\n  root := CounterRoot env first second" in formatted
+    path = ROOT / "Examples/SharedResourceExample.lean"
+    text = path.read_text().replace("reactive A (env", "reactive A(env")
+    document = await client.open(path, text)
+    edits = await client.request("textDocument/formatting", {
+        "textDocument": document, "options": {"tabSize": 2, "insertSpaces": True},
+    })
+    assert len(edits) == 1, edits
+    formatted = edits[0]["newText"]
+    assert "reactive A (env" in formatted
+    assert "run : Request Unit := do\n    a1" in formatted
+    assert "before (milliseconds 100) Action do\n" in formatted
+    assert "\n        peer.a1\n" in formatted and "\n        b.b1\n" in formatted
+    path = ROOT / "Examples/TimedActionsExample.lean"
+    text = path.read_text().replace("(milliseconds 200) peer.a1", "(milliseconds 200)peer.a1")
+    document = await client.open(path, text)
+    edits = await client.request("textDocument/formatting", {
+        "textDocument": document, "options": {"tabSize": 2, "insertSpaces": True},
+    })
+    assert len(edits) == 1, edits
+    assert "after (milliseconds 500) before (milliseconds 200) peer.a1" in edits[0]["newText"]
+    path = ROOT / "Examples/TimedActionsExample2.lean"
+    text = path.read_text().replace("a1 (t : Nat)", "a1(t : Nat)")
+    document = await client.open(path, text)
+    edits = await client.request("textDocument/formatting", {
+        "textDocument": document, "options": {"tabSize": 2, "insertSpaces": True},
+    })
+    assert len(edits) == 1, edits
+    assert "a1 (t : Nat) : Action := before t do" in edits[0]["newText"]
     print("Formatting LSP preserves native interfaces and formats reactive headers and delayed sends.")
 
 

@@ -1,4 +1,8 @@
 import Examples.PointExample
+import Examples.SharedResourceExample
+import Examples.TimedActionsExample
+import Examples.TimedActionsExample2
+import Examples.AfterRunner
 
 open CRO
 
@@ -148,7 +152,7 @@ reactive Sensor : Meter where
 reactive Consumer (reader : Ref Reader) : Startup where
   seen : Int := 0
   run : Request Unit := do
-    let value ← sync reader.read
+    let value ← reader.read
     seen := value
 
 end
@@ -208,3 +212,165 @@ example : capacityIs Fanout.backendIR (some 2) = true := by native_decide
 example : capacityIs Unbounded.backendIR none = true := by native_decide
 
 end QueueCapacity
+
+namespace SharedResourceChecks
+
+open SharedResourceExample
+
+example : SharedResources.model.resources SharedResources.model.startup = ["root"] := by decide
+example : SharedResources.model.resources ⟨"root", "a1.action1"⟩ = ["root.b", "root"] := by decide
+example : SharedResources.model.resources ⟨"root.b", "b1.action1"⟩ = ["root", "root.b"] := by decide
+
+example :
+    let env := Console.capture
+    let started := AfterRunner.startAt (SharedResources.initial env) (SharedResources.start env) 0
+    let tickAt := AfterRunner.dispatchAt (SharedResources.dispatch env)
+    let afterB := ((tickAt (milliseconds 1075)).run started).2
+    let afterA := ((tickAt (milliseconds 1500)).run afterB).2
+    started.nextRelease = some (seconds 1) ∧
+      started.pending.head?.bind Pending.relativeDeadline = some (milliseconds 100) ∧
+      started.pending.head?.bind Pending.absoluteDeadline = some (milliseconds 1100) ∧
+      afterB.nextRelease = some (milliseconds 1500) ∧
+      afterB.pending.head?.bind Pending.relativeDeadline = none ∧
+      afterA.nextRelease = some (milliseconds 2500) ∧
+      afterA.deadlineError = none ∧
+      afterA.store.root__b__count = 2 ∧
+      outputLines afterA.trace = ["A: (1, 1)", "B: 1", "A: (2, 2)"] := by native_decide
+
+end SharedResourceChecks
+
+-- The deadline comparison uses baselines, even when dispatch occurs much later.
+private def deadlineSend (parent child : Option Nat) : Machine Unit Unit :=
+  let target : Method := ⟨"root", "tick"⟩
+  let entry : Pending Unit := ⟨⟨0, target⟩, (), 100, parent⟩
+  let dispatch : Unit → Execution Unit Unit Unit := fun _ => do
+    let _ ← scheduleWithDeadline 20 child target ()
+  let run : Execution Unit Unit Unit := do
+    advanceTo 500
+    dispatchPending dispatch entry
+  (run.run (Machine.initial ())).2
+
+example : (deadlineSend (some 50) (some 29)).deadlineError =
+    some ⟨⟨"root", "tick"⟩, 150, 149⟩ ∧
+    (deadlineSend (some 50) (some 29)).pendingCount = 0 := by native_decide
+
+example : (deadlineSend (some 50) (some 30)).pendingCount = 1 ∧
+    (deadlineSend (some 50) (some 31)).pendingCount = 1 ∧
+    (deadlineSend none (some 0)).pendingCount = 1 ∧
+    (deadlineSend (some 50) none).pendingCount = 1 ∧
+    (deadlineSend none none).pendingCount = 1 := by native_decide
+
+namespace SRPChecks
+
+open SharedResourceExample
+
+example : SharedResources.srp.ceilings = [("root", 2), ("root.b", 2)] := by decide
+
+example : SharedResources.srp.tasks.map (fun task => (task.entry.name, task.priority)) =
+    [("run", 0), ("a1.action1", 2), ("b1.action1", 1)] := by decide
+
+structure Startup where
+  run : Request Unit
+
+reactive Timed : Startup where
+  run : Request Unit := do
+    let _ ← after (seconds 1) before (milliseconds 10) Action do pure ()
+    let _ ← after 0 before (milliseconds 20) Action do pure ()
+    let short := milliseconds 10
+    let _ ← after 0 before short Action do pure ()
+
+system Ordered where
+  root := Timed
+
+example : Ordered.srp.tasks.map SRPTask.priority = [0, 2, 1, 2] := by decide
+
+reactive Dynamic (duration : Nat) : Startup where
+  run : Request Unit := do
+    let _ ← after 0 before duration Action do pure ()
+
+/-- error: SRP requires a compile-time relative deadline for root.run.action1 -/
+#guard_msgs in
+system Unresolved (duration : Nat) where
+  root := Dynamic duration
+
+open TimedActionsExample
+
+example : TimedActions.srp.ceilings = [("root", 1), ("root.b", 2)] := by decide
+
+example : (TimedActions.srp.tasks.filter (·.kind == .message)).map (fun task =>
+    (task.entry.name, task.priority, task.resources)) =
+    [("b1", 2, ["root.b"]), ("a1", 1, ["root"])] := by decide
+
+example :
+    let env := Console.capture
+    let boot := AfterRunner.startAt (TimedActions.initial env) (TimedActions.start env) 0
+    let dispatch := AfterRunner.dispatchAt (TimedActions.dispatch env)
+    let afterB := ((dispatch (seconds 1)).run boot).2
+    let afterA := ((dispatch (milliseconds 1500)).run afterB).2
+    boot.pending.head?.bind Pending.absoluteDeadline = some (milliseconds 1100) ∧
+      afterB.pending.head?.bind Pending.absoluteDeadline = some (milliseconds 1700) ∧
+      afterA.pending.head?.bind Pending.absoluteDeadline = some (milliseconds 2600) ∧
+      afterA.deadlineError = none ∧
+      outputLines afterA.trace = ["B: 1", "A: (1, 1)"] := by native_decide
+
+structure Repeat where
+  run : Request Unit
+  tick : Action
+
+reactive Repeated : Repeat where
+  run : Request Unit := do
+    let _ ← after 0 before 10 self.tick
+    let _ ← after 0 before 20 self.tick
+
+  tick : Action := pure ()
+
+system MultipleDeadlines where
+  root := Repeated
+
+example : MultipleDeadlines.srp.tasks.map SRPTask.deadline =
+    [.infinite, .finite 10, .finite 20] := by decide
+
+example : TimedActionsExample2.TimedActions.srp.ceilings =
+    [("root", 1), ("root.b", 2)] := by decide
+
+example :
+    let env := Console.silent
+    let boot := AfterRunner.startAt (TimedActionsExample2.TimedActions.initial env)
+      (TimedActionsExample2.TimedActions.start env) 0
+    let dispatch := AfterRunner.dispatchAt (TimedActionsExample2.TimedActions.dispatch env)
+    let afterB := ((dispatch (seconds 1)).run boot).2
+    boot.pending.head?.bind Pending.relativeDeadline = some (milliseconds 100) ∧
+      afterB.pending.head?.bind Pending.relativeDeadline = some (milliseconds 200) ∧
+      afterB.deadlineError = none := by native_decide
+
+private def tickDeadline : Nat := milliseconds 25
+
+reactive ConstructorTimed (duration : Nat) : Repeat where
+  run : Request Unit := do
+    async self.tick
+
+  tick : Action := before duration do
+    pure ()
+
+system ConstructorDeadline where
+  root := ConstructorTimed tickDeadline
+
+example : ConstructorDeadline.srp.tasks.map SRPTask.deadline =
+    [.infinite, .finite (milliseconds 25)] := by decide
+
+example : (ConstructorDeadline.run 0).2.pending.head?.bind Pending.absoluteDeadline =
+    some (milliseconds 25) := by native_decide
+
+reactive DuplicateDeadline : Repeat where
+  run : Request Unit := do
+    let _ ← after 0 before 15 self.tick
+
+  tick : Action := before 20 do
+    pure ()
+
+/-- error: the target action already declares its deadline -/
+#guard_msgs in
+system Duplicate where
+  root := DuplicateDeadline
+
+end SRPChecks

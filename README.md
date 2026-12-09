@@ -88,6 +88,33 @@ At idle, a future application-heap collector would start from the static object 
 
 The native subset currently uses inline values and statically allocated application storage. It has no application heap or collector. POSIX and libc allocations are outside that storage model. The heap numbers from `lake exe after-int32` describe the separate stock Lean host, including its logging, instrumentation, and runtime allocations.
 
+## Shared-resource example
+
+Run [SharedResourceExample](Examples/SharedResourceExample.lean) with `lake exe shared-resource`. Object A stores a point with two `UInt32` coordinates. Object B stores a `UInt32` counter. Startup calls A's request. A sends to B with `after (seconds 1) before (milliseconds 100)`. B sends back to A with `after (milliseconds 500)` and an infinite deadline.
+
+The offset in `after` adds to the current activation's absolute baseline. A synchronous request shares that activation's window. The optional `before` gives a completion deadline relative to the new baseline.
+The reference runner records the window and dispatches by baseline. The generic
+native backend currently supports the subset without finite deadlines.
+
+Run [TimedActionsExample](Examples/TimedActionsExample.lean) with `lake exe timed-actions`.
+A and B send directly to each other's named actions. A sends to `b.b1` with
+`after (seconds 1) before (milliseconds 100) b.b1`. B sends to `peer.a1` with a
+500 ms offset and a 200 ms deadline. Each action accesses just its own state.
+The generated SRP plan therefore gives A ceiling 1 and B ceiling 2.
+
+In a handler's `do` block, write `a1` or `self.a1` to call the owning object's request, and `peer.a1` to call a statically wired peer. The same forms work on the right of a `let x ←` binding. In these call positions, the reactive operation names and static receivers take precedence. Existing `sync` calls continue to work and generate the same synchronous edges.
+
+The Lean checks show that startup reaches only A's state and that each delayed activation has both objects in its conservative resource footprint. That footprint includes the stateful owner of the activation and the state reached by its synchronous call.
+
+[TimedActionsExample2](Examples/TimedActionsExample2.lean) puts the deadlines
+on the receiving actions. Write `b1 : Action := before (milliseconds 100) do`
+to declare a fixed deadline or `a1 (t : Nat) : Action := before t do` to take
+it from a typed argument. A deadline can also use an object constructor
+parameter bound to a named Lean constant. The sender supplies the release
+offset with `after`. The declared duration is measured from the child
+message's baseline. A send to an action with a declared deadline cannot
+also supply `before`. SRP still requires a statically resolvable duration.
+
 ## Reflex reaction timer
 
 Run the interactive [Reflex example](Examples/Reflex.lean) with `lake exe reflex`. Press Return to start, wait for **Go!**, then press Return to see your reaction time. An early press cancels the round. Use EOF to exit (`Ctrl+D` in a Unix terminal).
@@ -129,3 +156,51 @@ python3 Tests/check_native.py
 ```
 
 `import LeanCro` loads the new DSL. For older scratch examples, build the original prototype with `lake build LeanCro.Reactive` and import `LeanCro.Reactive` explicitly.
+
+### System diagrams
+
+Run `lake run system-docs Examples.SharedResourceExample SharedResourceExample.SharedResources`
+from the workspace root. It builds the system and writes Mermaid Markdown and a PDF under
+`.lake/build/system-docs/`. Use `--output DIR` to select another directory. PDF export uses
+`merman-cli` and Poppler's `pdfunite` on `PATH`. Install Merman with
+`cargo install merman-cli --version 0.12.3 --locked`. The Poppler package is
+`poppler-utils` on Debian/Ubuntu. On Arch Linux, run `sudo pacman -S poppler`.
+On macOS, run `brew install poppler`.
+Use `--markdown-only` to skip the PDF and its rendering dependencies.
+
+The structure view distinguishes containment from `Ref` bindings and labels each
+resource with its SRP ceiling. The interaction view
+shows synchronous calls and asynchronous sends, including their baseline offsets and
+relative deadlines. Both file formats use the same diagrams extracted from the compiled system.
+
+### Deadline validation
+
+At a send, the reference model compares absolute deadlines (baseline plus relative deadline).
+When both are finite, an earlier child deadline is a model error. Either deadline may be
+infinite. A rejected send does not enter the queue, and the first violation is available
+as `Machine.deadlineError`. The hosted runner reports the violation and exits.
+The generic C backend currently supports the subset without finite deadlines.
+
+### Static SRP analysis
+
+Each `system` declaration computes an SRP plan during elaboration and emits it as
+`SystemName.srp`. Reachable asynchronous handlers are tasks, with one task per
+handler and relative deadline. Input handlers are entries with infinite deadlines.
+Startup is recorded at level 0 and is excluded from ceilings because it runs
+before dispatch begins. A task inherits the state footprint of the synchronous calls
+it can make. Asynchronous sends start separate tasks. The analysis conservatively
+counts state-bearing objects reached by a task as resources, including code on
+branches the task may never take.
+
+A shorter relative deadline gives a higher static priority. Equal relative
+deadlines share a level. The lowest dispatched priority is 1. An infinite
+deadline uses that level when an unconstrained task is present.
+The ceiling of a resource is the highest priority of any task that can claim it.
+A reachable finite deadline must reduce to a compile-time `Nat` in microseconds.
+Release offsets can still depend on runtime values because they do not determine
+static priority.
+
+`SharedResourceExample.SharedResources.srp` assigns priority 2 to the action
+with the 100 ms deadline and priority 1 to the unconstrained action. Both
+`root` and `root.b` have ceiling 2. This table is available for scheduler
+generation. Execution-time bounds and deadline feasibility are separate analyses.

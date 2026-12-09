@@ -40,3 +40,18 @@ lean_exe «after-int32» where
 @[default_target]
 lean_exe «arg-i32» where
   root := `Examples.ArgI32Main
+
+@[default_target]
+lean_exe «shared-resource» where
+  root := `Examples.SharedResourceMain
+
+script «system-docs» (args) do
+  let child ← IO.Process.spawn {
+    cmd := "python3"
+    args := #["Docs/system.py"] ++ args.toArray
+  }
+  child.wait
+
+@[default_target]
+lean_exe «timed-actions» where
+  root := `Examples.TimedActionsMain
