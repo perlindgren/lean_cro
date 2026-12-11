@@ -23,19 +23,35 @@ private def waitUntil (release : Nat) : IO Nat := do
     let remainingMs := (release - time + 999) / 1000
     IO.sleep (min remainingMs 1000).toUInt32
 
+private def flushOutput (machine : Machine Store Message) : IO (Machine Store Message) := do
+  let stdout ← IO.getStdout
+  let (lines, next) := machine.takeOutput
+  for line in lines do
+    stdout.putStrLn line
+  stdout.flush
+  if let some error := next.deadlineError then
+    throw (IO.userError s!"model error scheduling {error.target.object}.{error.target.name}: absolute deadline {error.child} µs is earlier than the parent's {error.parent} µs")
+  return next
+
+/-- Service ready messages during a hosted idle sleep and return the updated machine. -/
+def idlePlatform (dispatch : Message → Execution Store Message Unit) : IdlePlatform Store Message where
+  sleep duration machine := do
+    let wake := (← IO.monoNanosNow) / 1000 + milliseconds duration.toNat
+    let mut current := machine
+    repeat
+      let some release := current.nextRelease.filter (· ≤ wake) | break
+      let time ← waitUntil release
+      current ← flushOutput (((dispatchAt dispatch time).run current).2)
+    let time ← waitUntil wake
+    return ((advanceTo time).run current).2
+
 def run (boot : Console → Nat → Machine Store Message)
     (tickAt : Console → Nat → Execution Store Message Unit)
     (onIdle : IO Unit := pure ()) : IO Unit := do
-  let stdout ← IO.getStdout
   let env := Console.capture
   let mut machine := boot env ((← IO.monoNanosNow) / 1000)
   repeat
-    let (lines, next) := machine.takeOutput
-    for line in lines do
-      stdout.putStrLn line
-    stdout.flush
-    if let some error := next.deadlineError then
-      throw (IO.userError s!"model error scheduling {error.target.object}.{error.target.name}: absolute deadline {error.child} µs is earlier than the parent's {error.parent} µs")
+    let next ← flushOutput machine
     onIdle
     let some release := next.nextRelease | break
     let time ← waitUntil release

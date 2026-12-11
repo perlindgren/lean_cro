@@ -55,3 +55,7 @@ script «system-docs» (args) do
 @[default_target]
 lean_exe «timed-actions» where
   root := `Examples.TimedActionsMain
+
+@[default_target]
+lean_exe «init-idle» where
+  root := `Examples.InitIdleMain

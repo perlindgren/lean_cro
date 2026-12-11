@@ -73,6 +73,10 @@ async def check_navigation(client):
         ("SharedResourceExample", "b.b1", "b1 : Request Unit", "SharedResourceExample", "b1 : Request Unit := do"),
         ("TimedActionsExample", "peer.a1", "Action", "TimedActionsExample", "a1 : Action"),
         ("TimedActionsExample2", "peer.a1", "Nat → Action", "TimedActionsExample2", "a1 : Nat → Action"),
+        ("InitIdleExample", "  idle", "CRO.CroSystem.idle", "../LeanCro/Static", "idle : Idle"),
+        ("InitIdleExample", "a.updateX", "updateX : Action", "InitIdleExample", "updateX : Action := do"),
+        ("InitIdleExample", "point.y +", "Point.y", "InitIdleExample", "y : UInt32"),
+        ("InitIdleExample", "counter.read", "Request UInt32", "InitIdleExample", "read : Request UInt32"),
     ]
     documents = {}
     for source, marker, signature, target, declaration in checks:
@@ -81,12 +85,15 @@ async def check_navigation(client):
         if path not in documents:
             documents[path] = await client.open(path, path.read_text())
         line, = [index for index, content in enumerate(lines) if marker in content]
-        character = lines[line].index(marker) + (4 if marker.startswith(": ") else len(marker) - 2)
+        offset = 4 if marker.startswith(": ") else len(marker) - 2
+        if marker == "point.y +":
+            offset = len("point.")
+        character = lines[line].index(marker) + offset
         params = {"textDocument": documents[path], "position": {"line": line, "character": character}}
         hover = await client.request("textDocument/hover", params)
         assert hover and signature in hover["contents"]["value"], (marker, hover)
         links = await client.request("textDocument/definition", params)
-        target_path = ROOT / "Examples" / f"{target}.lean"
+        target_path = (ROOT / "Examples" / f"{target}.lean").resolve()
         target_lines = target_path.read_text().splitlines()
         assert any(
             link["targetUri"] == target_path.as_uri()
@@ -140,6 +147,15 @@ async def check_formatting(client):
     })
     assert len(edits) == 1, edits
     assert "a1 (t : Nat) : Action := before t do" in edits[0]["newText"]
+    path = ROOT / "Examples/InitIdleExample.lean"
+    text = path.read_text().replace("point.y := value", "point.y:=value")
+    document = await client.open(path, text)
+    edits = await client.request("textDocument/formatting", {
+        "textDocument": document, "options": {"tabSize": 2, "insertSpaces": True},
+    })
+    assert len(edits) == 1, edits
+    assert "point.x := point.y + counter.read" in edits[0]["newText"]
+    assert "point.y := value" in edits[0]["newText"]
     print("Formatting LSP preserves native interfaces and formats reactive headers and delayed sends.")
 
 

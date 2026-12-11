@@ -36,6 +36,7 @@ structure Model where
   calls : List Call
   startup : Method
   inputs : List (String × Method) := []
+  idle : Option Method := none
   deriving Repr, Lean.ToExpr
 
 private def reachableMethods (calls : List Call) : Nat → List Method → List Method → List Method
@@ -64,6 +65,7 @@ inductive TaskDeadline where
 
 inductive TaskKind where
   | startup
+  | idle
   | input (port : String)
   | message
   deriving Repr, DecidableEq, Lean.ToExpr
@@ -72,7 +74,7 @@ structure SRPTask where
   kind : TaskKind
   entry : Method
   deadline : TaskDeadline
-  /-- Larger numbers denote higher priorities. Zero denotes startup, before dispatch begins. -/
+  /-- Larger numbers denote higher priorities. Zero denotes startup or idle. -/
   priority : Nat
   resources : List String
   deriving Repr, DecidableEq, Lean.ToExpr
@@ -86,7 +88,7 @@ structure SRPPlan where
 /-- Build the SRP task and ceiling tables or report message handlers with unresolved deadlines. -/
 def Model.analyzeSRP (model : Model) (sends : List (Method × Method × TaskDeadline)) :
     Except (List Method) SRPPlan := do
-  let roots := model.startup :: model.inputs.map Prod.snd
+  let roots := model.startup :: model.idle.toList ++ model.inputs.map Prod.snd
   let reachable := reachableMethods model.calls model.methods.length roots []
   let messages := (sends.filterMap fun (source, target, deadline) =>
     if reachable.contains source then some (target, deadline) else none).eraseDups
@@ -100,12 +102,13 @@ def Model.analyzeSRP (model : Model) (sends : List (Method × Method × TaskDead
     | _ => none).eraseDups
   let hasInfinite := !model.inputs.isEmpty || messages.any (fun (_, deadline) => deadline == .infinite)
   let task (kind : TaskKind) (entry : Method) (deadline : TaskDeadline) : SRPTask :=
-    let priority := if kind == .startup then 0 else
+    let priority := if kind == .startup || kind == .idle then 0 else
       match deadline with
       | .finite duration => 1 + hasInfinite.toNat + (deadlines.filter (duration < ·)).length
       | _ => 1
     ⟨kind, entry, deadline, priority, model.resources entry⟩
   let tasks := task .startup model.startup .infinite ::
+    (model.idle.toList.map fun entry => task .idle entry .infinite) ++
     (model.inputs.map fun (port, entry) => task (.input port) entry .infinite) ++
     (messages.map fun (entry, deadline) => task .message entry deadline)
   let ceilings := model.objects.filterMap fun object =>
@@ -199,6 +202,60 @@ def Console.silent : Console :=
 
 abbrev Execution (State Message α : Type) := StateM (Machine State Message) α
 
+/-- A sleep request supplied by the platform environment. -/
+inductive IdleSleep : Type → Type
+  | forMilliseconds (duration : UInt32) : IdleSleep Unit
+
+/-- The runtime's interpretation of a sleep request, including any dispatch while waiting. -/
+structure IdlePlatform (State Message : Type) where
+  sleep : UInt32 → Machine State Message → IO (Machine State Message)
+
+private abbrev IdleHostM (State Message : Type) :=
+  ReaderT (IdlePlatform State Message) (StateT (Machine State Message) IO)
+
+/-- Execution of a divergent idle body with explicitly lifted environment operations. -/
+def IdleExecution (State Message α : Type) := IdleHostM State Message α
+
+instance : Monad (IdleExecution State Message) :=
+  inferInstanceAs (Monad (IdleHostM State Message))
+
+instance : Lean.Order.MonadTail (IdleExecution State Message) :=
+  inferInstanceAs (Lean.Order.MonadTail (IdleHostM State Message))
+
+instance : Inhabited (IdleExecution State Message α) :=
+  ⟨show IdleHostM State Message α from fun _ _ =>
+    throw (IO.userError "uninitialized idle computation")⟩
+
+def IdleExecution.run (action : IdleExecution State Message α)
+    (platform : IdlePlatform State Message) (machine : Machine State Message) :
+    IO (α × Machine State Message) :=
+  StateT.run (ReaderT.run action platform) machine
+
+def readIdleField (field : State → α) : IdleExecution State Message α :=
+  show IdleHostM State Message α from fun _ machine => pure (field machine.store, machine)
+
+def updateIdleStore (update : State → State) : IdleExecution State Message Unit :=
+  show IdleHostM State Message Unit from fun _ machine =>
+    pure ((), { machine with store := update machine.store })
+
+instance : MonadLift (Execution State Message) (IdleExecution State Message) where
+  monadLift action := show IdleHostM State Message _ from fun _ machine =>
+    pure (action.run machine)
+
+instance : MonadLift IdleSleep (IdleExecution State Message) where
+  monadLift action := match action with
+    | .forMilliseconds duration =>
+      show IdleHostM State Message Unit from fun platform machine => do
+        return ((), ← platform.sleep duration machine)
+
+instance (priority := high) : MonadLift ConsoleCommand (IdleExecution State Message) where
+  monadLift command := show IdleHostM State Message _ from fun _ machine => do
+    let stdout ← IO.getStdout
+    for line in command.lines do
+      stdout.putStrLn line
+    stdout.flush
+    return (command.result, machine)
+
 def milliseconds (amount : Nat) : Nat := amount * 1000
 
 def seconds (amount : Nat) : Nat := milliseconds (amount * 1000)
@@ -285,8 +342,12 @@ private def enqueueWithDelay (delay : Nat) (deadline : Option Nat)
       · exact List.mem_cons_of_mem _ (machine.pendingWasQueued candidate member)
   })
 
+/-- Queue an immediate message and return its cancellation ticket. -/
+def enqueueTicket (target : Method) (message : Message) : Execution State Message Ticket :=
+  Prod.fst <$> enqueueWithDelay 0 none target message
+
 def enqueue (target : Method) (message : Message) : Execution State Message Unit := do
-  let _ ← enqueueWithDelay 0 none target message
+  let _ ← enqueueTicket target message
   pure ()
 
 /-- Preserve the identity of a finite-deadline send site for elaboration. -/

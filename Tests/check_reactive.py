@@ -86,7 +86,7 @@ cases = {
         "  number : Nat\n"
         "reactive Bad : Invalid where\n"
         "  run : Request Unit := pure ()\n",
-        "must be a request or an action",
+        "must be a request, an action, or idle",
     ),
     "operation outside the reference interface": (
         "structure Extended extends Startup where\n"

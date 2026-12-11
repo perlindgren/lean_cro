@@ -3,6 +3,7 @@ import Examples.SharedResourceExample
 import Examples.TimedActionsExample
 import Examples.TimedActionsExample2
 import Examples.AfterRunner
+import Examples.InitIdleExample
 
 open CRO
 
@@ -374,3 +375,105 @@ system Duplicate where
   root := DuplicateDeadline
 
 end SRPChecks
+
+
+example :
+    InitIdleExample.Environment → IdleExecution InitIdleExample.InitIdle.Store InitIdleExample.InitIdle.Message Empty :=
+  InitIdleExample.InitIdle.idle
+
+example :
+    let env : InitIdleExample.Environment := ⟨Console.capture, IdleSleep.forMilliseconds⟩
+    let boot := (InitIdleExample.InitIdle.start env |>.run (InitIdleExample.InitIdle.initial env)).2
+    boot.store.root__count.toNat = 0 ∧ boot.pendingCount = 1 ∧ outputLines boot.trace = ["init", "updateX (0, 0)"] :=
+  by native_decide
+
+example : True := by
+  fail_if_success
+    have : MonadLift IO (IdleExecution Unit Unit) := inferInstance
+  trivial
+
+#guard
+  let env : InitIdleExample.Environment := ⟨Console.silent, IdleSleep.forMilliseconds⟩
+  let (_, machine) := InitIdleExample.InitIdle.run env 0
+  (machine.store.root__a__point.x.toNat, machine.store.root__a__point.y.toNat,
+    machine.store.root__b__count.toNat, machine.pendingCount) == (0, 0, 0, 1)
+
+#guard
+  let env : InitIdleExample.Environment := ⟨Console.silent, IdleSleep.forMilliseconds⟩
+  let boot := (InitIdleExample.InitIdle.run env 0).2
+  let next := ((AfterRunner.dispatchAt (InitIdleExample.InitIdle.dispatch env) (milliseconds 400)).run boot).2
+  next.pendingCount == 1 && next.nextRelease == some (milliseconds 800)
+
+example : InitIdleExample.InitIdle.model.resources ⟨"root.a", "updateX"⟩ =
+    ["root.a", "root.b"] := by decide
+
+example : InitIdleExample.InitIdle.model.resources ⟨"root.a", "setY"⟩ =
+    ["root.a"] := by decide
+
+example : InitIdleExample.InitIdle.model.resources InitIdleExample.InitIdle.model.startup =
+    ["root", "root.a", "root.b"] := by decide
+
+example : InitIdleExample.InitIdle.model.resources ⟨"root", "idle"⟩ =
+    ["root", "root.a"] := by decide
+
+namespace AsyncTicketChecks
+
+structure RootInterface where
+  run : Request Unit
+  tick : Action
+
+reactive Root : RootInterface where
+  count : Nat := 0
+
+  run : Request Unit := do
+    let ticket : Ticket ← async self.tick
+    abort ticket
+    let inlineTicket : Ticket ← async Action do
+      count := count + 10
+    abort inlineTicket
+    let _ : Unit ← sync self.tick
+
+  tick : Action := do
+    count := count + 1
+
+system Tickets where
+  root := Root
+
+example : (Tickets.run 0).2.store.root__count = 1 ∧
+    (Tickets.run 0).2.pendingCount = 0 := by native_decide
+
+end AsyncTicketChecks
+
+namespace RequestExpressionChecks
+
+structure RootInterface where
+  run : Request (Nat × Nat × Bool × Bool)
+  next : Request Nat
+  check : Request Bool
+
+reactive Root : RootInterface where
+  count : Nat := 0
+
+  run : Request (Nat × Nat × Bool × Bool) := do
+    let ordered := self.next * 10 + self.next
+    let conditional := if false then self.next else 9
+    let conjunction := false && self.check
+    let disjunction := true || self.check
+    return (ordered, conditional, conjunction, disjunction)
+
+  next : Request Nat := do
+    count := count + 1
+    return count
+
+  check : Request Bool := do
+    count := count + 10
+    return true
+
+system Requests where
+  root := Root
+
+#guard
+  let ((result, _), machine) := Requests.run 0
+  result == (12, 9, false, true) && machine.store.root__count == 2
+
+end RequestExpressionChecks

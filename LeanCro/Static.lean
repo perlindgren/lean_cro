@@ -10,6 +10,13 @@ inductive Request (α : Type u) : Type u
 /-- Signature marker for an asynchronous operation. -/
 inductive Action : Type
 
+/-- A non-returning background body entered by the runtime after initialization. -/
+inductive Idle : Type
+
+structure CroSystem where
+  init : Request Unit
+  idle : Idle
+
 declare_syntax_cat croBinder
 syntax ppHardSpace "(" ident " : " term ")" : croBinder
 
@@ -50,6 +57,7 @@ private structure Signature where
   arguments : Array Term := #[]
   result : Term
   kind : CallKind
+  idle : Bool := false
   deriving Inhabited
 
 private structure Field where
@@ -127,10 +135,10 @@ private def addFieldInfo (stx : Syntax) (interfaceName field : Name) : CommandEl
 private def operationDoc (owner : Name) (signature : Signature) : CoreM String := do
   let arguments ← signature.arguments.toList.mapM fun term =>
     return (← Lean.PrettyPrinter.ppTerm term).pretty
-  let result ← if signature.kind == .sync then
+  let result ← if signature.idle then pure "Idle" else if signature.kind == .sync then
     (fun formatted => "Request " ++ formatted.pretty) <$> Lean.PrettyPrinter.ppTerm signature.result
   else pure "Action"
-  let kind := if signature.kind == .sync then "Synchronous request" else "Asynchronous action"
+  let kind := if signature.idle then "Divergent idle body" else if signature.kind == .sync then "Synchronous request" else "Asynchronous action"
   let type := String.intercalate " → " (arguments ++ [result])
   return s!"{kind} on `{owner}`.\n\n```lean\n{signature.name.getId} : {type}\n```"
 
@@ -159,6 +167,8 @@ private def distinct (names : Array Ident) : CommandElabM Unit := do
 private def operationType (type : Term) : Option (CallKind × Term) :=
   if type.raw.isIdent && (type.raw.getId == `Action || type.raw.getId == ``Action) then
     some (.async, ⟨(mkIdent ``Unit).raw⟩)
+  else if type.raw.isIdent && (type.raw.getId == `Idle || type.raw.getId == ``Idle) then
+    some (.sync, ⟨(mkIdent ``Unit).raw⟩)
   else if type.raw.getKind == ``Lean.Parser.Term.app && type.raw[0].isIdent &&
       (type.raw[0].getId == `Request || type.raw[0].getId == ``Request) &&
       type.raw[1].getArgs.size == 1 then
@@ -193,9 +203,13 @@ private def readInterface (name : Name) : CommandElabM (Array Signature) := lift
         let name := mkIdent field
         if result.isConstOf ``Action then
           return { name, arguments, result := ⟨(mkIdent ``Unit).raw⟩, kind := .async }
+        if result.isConstOf ``Idle then
+          unless field == `idle && arguments.isEmpty do
+            throwError "Idle must be a parameterless field named 'idle'"
+          return { name, result := ⟨(mkIdent ``Unit).raw⟩, kind := .sync, idle := true }
         if result.isAppOfArity ``Request 1 && !result.hasFVar then
           return { name, arguments, result := ← signatureTerm result.appArg!, kind := .sync }
-        throwError "interface field '{field}' must be a Request or an Action"
+        throwError "interface field '{field}' must be a Request, an Action, or Idle"
 
 private def parseTemplate (declaration : Syntax) : CommandElabM Template := do
   let `(command| reactive $_:ident $params:croBinder* : $iface:ident
@@ -219,7 +233,8 @@ private def parseTemplate (declaration : Syntax) : CommandElabM Template := do
       if let some (kind, result) := operationType type then
         let some entry := operations.find? (fun entry => entry.name.getId == name.getId)
           | throwErrorAt name "operation '{name.getId}' is absent from interface '{interfaceName}'"
-        if entry.kind != kind || entry.arguments.size != args.size then
+        let idle := type.raw.isIdent && (type.raw.getId == `Idle || type.raw.getId == ``Idle)
+        if entry.kind != kind || entry.idle != idle || entry.arguments.size != args.size then
           throwErrorAt name "operation '{name.getId}' has a different kind or arity from its interface"
         let binders ← args.mapM parseBinder
         distinct (binders.map Prod.fst)
@@ -261,6 +276,35 @@ private def implicitRequest (template : Template) (stx : Syntax) : Bool :=
         template.children.any (fun child => child.name.getId == receiver)
     | _ => false
 
+private def isReactiveReceiver (template : Template) (receiver : Name) : Bool :=
+  receiver == `self || template.references.contains receiver ||
+    template.children.any (·.name.getId == receiver)
+
+private def qualifiedOperation (template : Template) (stx : Syntax) : Bool :=
+  match (callTarget stx).getId with
+  | .str (.str .anonymous receiver) _ => isReactiveReceiver template (Name.mkSimple receiver)
+  | _ => false
+
+private def stateFieldPath (template : Template) (stx : Syntax) : Option (Name × List Name) := do
+  guard stx.isIdent
+  let base :: fields := stx.getId.components | none
+  guard (template.fields.any (·.name.getId == base))
+  return (base, fields)
+
+private def addStateProjectionInfo (template : Template) (stx : Syntax) : CommandElabM Unit := do
+  let some (base, fields) := stateFieldPath template stx | return
+  let some last := fields.getLast? | return
+  let some state := template.fields.find? (·.name.getId == base) | return
+  let receiver ← liftTermElabM <| Term.withoutErrToSorry do
+    try
+      let mut type ← Term.elabTerm state.type none
+      for field in fields.dropLast do
+        type ← Meta.withLocalDeclD `stateField type fun value => do
+          Meta.inferType (← Meta.mkProjection value field)
+      return (← Meta.whnf type).getAppFn.constName?
+    catch _ => return none
+  if let some structName := receiver then addFieldInfo stx structName last
+
 private partial def addHandlerInfo (owner scope : Name) (template : Template) (stx : Syntax) :
     CommandElabM Unit := do
   let target :=
@@ -268,6 +312,7 @@ private partial def addHandlerInfo (owner scope : Name) (template : Template) (s
     else if stx.getKind == ``croAfter then some (callTarget stx[2])
     else if stx.getKind == ``croBefore then some (callTarget stx[4])
     else if implicitRequest template stx then some (callTarget stx[0])
+    else if qualifiedOperation template stx then some (callTarget stx)
     else none
   if let some target := target then
     if let .str (.str .anonymous receiver) method := target.getId then
@@ -283,6 +328,7 @@ private partial def addHandlerInfo (owner scope : Name) (template : Template) (s
           addEditorInfo target (templateKey implementation ++ method)
     else if implicitRequest template stx then
       addEditorInfo target (templateKey owner ++ target.getId)
+  addStateProjectionInfo template stx
   for child in stx.getArgs do
     addHandlerInfo owner scope template child
 
@@ -336,8 +382,8 @@ private partial def collectObjects (implementations : NameMap Template)
 
 private inductive Binding where
   | reference (index : Nat)
-  | input (index : Nat)
-  | constant (name : Name)
+  | input (index : Nat) (fields : List Name := [])
+  | constant (name : Name) (fields : List Name := [])
   deriving Inhabited
 
 private structure Object where
@@ -352,16 +398,26 @@ private def bindObjects (declarations : Array ObjectDecl)
     let mut arguments := #[]
     for ((parameter, _), arg) in node.template.parameters.zip node.arguments do
       let name := arg.getId
+      let base := name.components.headD name
+      let fields := name.components.drop 1
+      let child (parent : Nat) (path : Name) :=
+        declarations.findIdx? (fun decl => decl.path == declarations[parent]!.path ++ path)
+      let exactChild := node.parent.bind (fun parent => child parent name)
       let binding : Option Binding := match node.parent with
-        | none => (inputs.findIdx? (fun pair : Binder => pair.1.getId == name)).map Binding.input
+        | none => (inputs.findIdx? (fun pair : Binder => pair.1.getId == base)).map (fun index => .input index)
         | some parent =>
           let enclosing := resolved[parent]!
-          if name == `self then some (.reference parent)
-          else if let some index := declarations.findIdx? (fun decl : ObjectDecl =>
-              decl.path == enclosing.declaration.path ++ name) then some (.reference index)
-          else (enclosing.arguments.find? (fun pair : Name × Binding => pair.1 == name)).map Prod.snd
+          if base == `self then some (.reference parent)
+          else if let some index := exactChild.orElse (fun () => child parent base) then
+            some (.reference index)
+          else (enclosing.arguments.find? (fun pair : Name × Binding => pair.1 == base)).map Prod.snd
       let binding ← match binding with
-        | some binding => pure binding
+        | some (.input index path) => pure (.input index (path ++ fields))
+        | some (.constant constant path) => pure (.constant constant (path ++ fields))
+        | some (.reference index) =>
+          unless fields.isEmpty || exactChild == some index do
+            throwErrorAt arg "cannot project fields from a reactive object reference"
+          pure (.reference index)
         | none =>
           if (node.template.references.find? parameter.getId).isSome then
             throwErrorAt arg "unknown constructor argument '{name}'"
@@ -372,9 +428,8 @@ private def bindObjects (declarations : Array ObjectDecl)
               if (← getEnv).contains qualified then pure [(qualified, [])]
               else resolveGlobalName name (enableLog := false)
             | none => resolveGlobalName name (enableLog := false)
-          match candidates.filterMap (fun (constant, projections) =>
-            if projections.isEmpty then some constant else none) with
-          | [constant] => pure (.constant constant)
+          match candidates with
+          | [(constant, projections)] => pure (.constant constant (projections.map Name.mkSimple))
           | [] => throwErrorAt arg "unknown constructor argument '{name}'"
           | _ => throwErrorAt arg "ambiguous constructor argument '{name}'"
       match binding, node.template.references.find? parameter.getId with
@@ -382,7 +437,7 @@ private def bindObjects (declarations : Array ObjectDecl)
         let actual := declarations[index]!.template.interfaceName
         unless actual == expected || (← getAllParentStructures actual).contains expected do
           throwErrorAt arg "object has interface '{actual}', expected '{expected}'"
-      | .input _, none | .constant _, none => pure ()
+      | .input .., none | .constant .., none => pure ()
       | _, _ => throwErrorAt arg "argument kind does not match parameter '{parameter.getId}'"
       arguments := arguments.push (parameter.getId, binding)
     resolved := resolved.push { declaration := node, arguments }
@@ -423,10 +478,14 @@ private def inputBinder (model : Compilation) (index : Nat) :
 private def withInputs (object : Object) (body : Term) : CommandElabM Term := do
   let mut result := body
   for ((name, value), (_, type)) in (object.arguments.zip object.declaration.template.parameters).reverse do
-    let expression ← match value with
-      | .input index => pure (localIdent "cro_input_" index)
-      | .constant constant => pure (mkIdent constant)
+    let (base, fields) ← match value with
+      | .input index fields => pure (localIdent "cro_input_" index, fields)
+      | .constant constant fields => pure (mkIdent constant, fields)
       | .reference _ => continue
+    let mut expression : Term := ⟨base.raw⟩
+    for field in fields do
+      let field := mkIdent field
+      expression ← `(($expression).$field:ident)
     result ← `(let $(mkIdent name) : $type := $expression; $result)
   return result
 
@@ -457,6 +516,8 @@ private def resolveCall (model : Compilation) (owner : Nat) (call : Syntax) :
   let some index := model.operations.findIdx? (fun operation =>
       operation.owner == destination && operation.signature.name.getId == Name.mkSimple method)
     | throwErrorAt target "unknown operation '{method}' on '{receiver}'"
+  if model.operations[index]!.signature.idle then
+    throwErrorAt target "the runtime enters the idle body"
   unless arguments.size == model.operations[index]!.signature.arguments.size do
     throwErrorAt call "wrong number of arguments for '{method}'"
   return (index, arguments)
@@ -506,13 +567,13 @@ private def resolveInput (model : Compilation) (binding : TSyntax `croInput) :
       operation.owner == owner && operation.signature.name.getId == Name.mkSimple method)
     | throwErrorAt target "unknown input request '{method}'"
   let signature := model.operations[operation]!.signature
-  if signature.kind != .sync || !signature.arguments.isEmpty then
+  if signature.kind != .sync || signature.idle || !signature.arguments.isEmpty then
     throwErrorAt target "an input must bind to a parameterless Unit request"
   addEditorInfo target.raw (templateKey model.objects[owner]!.declaration.implementation ++ Name.mkSimple method)
   return { port, operation }
 
 private def compileSend (model : Compilation) (index : Nat) (target : Operation)
-    (arguments : Array Term) (delay deadline : Option Term) (site : Nat) :
+    (arguments : Array Term) (delay deadline : Option Term) (site : Nat) (discardTicket : Bool) :
     CommandElabM Syntax := do
   let message := mkIdent (`Message ++ (localIdent "action_" index).getId)
   let method ← methodTerm model target
@@ -521,16 +582,58 @@ private def compileSend (model : Compilation) (index : Nat) (target : Operation)
       `(CRO.scheduleWithDeadline $delay (some (CRO.sendDeadline $(quote site) $deadline))
           $method ($message $arguments*))
     | some delay, none => `(CRO.schedule $delay $method ($message $arguments*))
-    | none, _ => `(CRO.enqueue $method ($message $arguments*))
+    | none, _ =>
+      if discardTicket then `(CRO.enqueue $method ($message $arguments*))
+      else `(CRO.enqueueTicket $method ($message $arguments*))
+  if discardTicket && delay.isSome then
+    return (← `($send *> pure ())).raw
   return send.raw
 
-private partial def compileBody (model : Compilation) (source : Operation) (stx : Syntax) :
+private def isImmediateSend (stx : Syntax) : Bool :=
+  stx.getKind == ``croAsync || stx.getKind == ``croInlineAsync
+
+private def standaloneSend (stx : Syntax) : Option Syntax := do
+  guard (stx.getKind == ``Lean.Parser.Term.doSeqItem &&
+    stx[0].getKind == ``Lean.Parser.Term.doExpr)
+  let expression := stx[0][0]
+  guard (expression.getKind == ``Lean.Parser.Term.nestedAction &&
+    expression[1].getKind == ``Lean.Parser.Term.doExpr)
+  let send := expression[1][0]
+  guard (isImmediateSend send ||
+    [``croAfter, ``croBefore, ``croInlineAfter, ``croInlineBefore].contains send.getKind)
+  return send
+
+
+-- A nested action under its own do block already has a place to run.
+private partial def needsDo (stx : Syntax) : Bool :=
+  if stx.getKind == ``Lean.Parser.Term.nestedAction then true
+  else if stx.getKind == ``Lean.Parser.Term.do then false
+  else stx.getArgs.any needsDo
+
+private def lowerConditional (condition yes no : Term) : CommandElabM Term := do
+  if needsDo yes.raw || needsDo no.raw then
+    `((← if $condition then do pure $yes else do pure $no))
+  else
+    `(if $condition then $yes else $no)
+
+private partial def compileBody (model : Compilation) (source : Operation) (stx : Syntax)
+    (discardTicket : Bool := false) :
     StateT Lowering CommandElabM Syntax := do
   let object := model.objects[source.owner]!.declaration
   let timed := stx.getKind == ``croBefore
   let delayed := stx.getKind == ``croAfter || timed
   let implicit := implicitRequest object.template stx
-  if stx.getKind == ``croInlineAsync || stx.getKind == ``croInlineAfter || stx.getKind == ``croInlineBefore then
+  if let some send := standaloneSend stx then
+    let send : Term := ⟨← compileBody model source send⟩
+    let action ← `(doElem| $send:term)
+    let statement ← `(doElem| let _ ← $action:doElem)
+    return stx.setArg 0 statement.raw
+  else if stx.getKind == ``Lean.Parser.Term.doSeqItem &&
+      stx[0].getKind == ``Lean.Parser.Term.doExpr && isImmediateSend stx[0][0] then
+    let send : Term := ⟨← compileBody model source stx[0][0] true⟩
+    let statement ← `(doElem| $send:term)
+    return stx.setArg 0 statement.raw
+  else if stx.getKind == ``croInlineAsync || stx.getKind == ``croInlineAfter || stx.getKind == ``croInlineBefore then
     let action ← parseInline stx
     let binders := action.captures.map Prod.fst
     distinct (object.template.parameters.map Prod.fst ++ object.template.fields.map Field.name ++
@@ -557,14 +660,14 @@ private partial def compileBody (model : Compilation) (source : Operation) (stx 
     let deadline ← action.deadline.mapM fun term => return (⟨← compileBody model source term.raw⟩ : Term)
     let arguments ← action.captures.mapM fun (_, value) =>
       return (⟨← compileBody model source value.raw⟩ : Term)
-    compileSend model index target arguments delay deadline lowering.edges.size
+    compileSend model index target arguments delay deadline lowering.edges.size discardTicket
   else if stx.getKind == ``croSync || stx.getKind == ``croAsync || delayed || implicit then
     let targetPosition := if implicit then 0 else if timed then 4 else if delayed then 2 else 1
     let (index, arguments) ← resolveCall model source.owner stx[targetPosition]
     let kind := if implicit || stx.getKind == ``croSync then CallKind.sync else CallKind.async
     let target := model.operations[index]!
-    unless kind == target.signature.kind do
-      throwErrorAt stx "sync requires a Request and async requires an Action (after also requires an Action)"
+    if kind == .async && target.signature.kind != .async then
+      throwErrorAt stx "async requires an Action (after also requires an Action)"
     let site := (← get).edges.size
     let delay : Option Term := if delayed then some ⟨stx[1]⟩ else none
     let declared := target.handler.deadline
@@ -592,29 +695,63 @@ private partial def compileBody (model : Compilation) (source : Operation) (stx 
         let delay ← match delay with
           | some delay => pure delay
           | none => `(0)
-        let send ← compileSend model index target locals (some delay) (some deadline) site
+        let send ← compileSend model index target locals (some delay) (some deadline) site discardTicket
         let send : Term ← ((arguments.zip locals).zip target.signature.arguments).foldrM
           (fun ((argument, localArg), type) (body : Term) => do
             let binder : Ident := ⟨localArg.raw⟩
             `(let $binder:ident : $type := $argument; $body)) ⟨send⟩
-        if !delayed then
-          return (← `($send *> pure ())).raw
         return send.raw
       let deadline ← deadline.mapM fun term => return (⟨← compileBody model source term.raw⟩ : Term)
-      compileSend model index target arguments delay deadline site
-  else if let some field := object.template.fields.find? (fun field =>
-      stx.getKind == ``Lean.Parser.Term.doReassign &&
-        stx[0][0][0].isIdent && stx[0][0][0].getId == field.name.getId) then
-    let fieldName := storeField object.path field.name.getId
-    let update ← `(Lean.Parser.Term.structInstLVal| $fieldName:ident)
+      compileSend model index target arguments delay deadline site discardTicket
+  else if qualifiedOperation object.template stx then
+    let (index, arguments) ← resolveCall model source.owner stx
+    let target := model.operations[index]!
+    unless target.signature.kind == .sync do
+      throwErrorAt stx "only Requests yield values in expressions"
+    let inputs := model.inputs.mapIdx (fun i _ => (⟨(localIdent "cro_input_" i).raw⟩ : Term))
+    let arguments ← arguments.mapM fun arg => return (⟨← compileBody model source arg.raw⟩ : Term)
+    modify fun lowering => { lowering with edges := lowering.edges.push (index, .sync) }
+    let call ← `($(localIdent "cro_handler_" index) $inputs* $arguments*)
+    let action ← `(doElem| $call:term)
+    return (← `((← $action:doElem))).raw
+  else if let `(term| if $condition then $yes else $no) := stx then
+    let condition : Term := ⟨← compileBody model source condition.raw⟩
+    let yes : Term := ⟨← compileBody model source yes.raw⟩
+    let no : Term := ⟨← compileBody model source no.raw⟩
+    return (← lowerConditional condition yes no).raw
+  else if let `(term| $left && $right) := stx then
+    let left : Term := ⟨← compileBody model source left.raw⟩
+    let right : Term := ⟨← compileBody model source right.raw⟩
+    if needsDo right.raw then return (← lowerConditional left right (← `(false))).raw
+    return (← `($left && $right)).raw
+  else if let `(term| $left || $right) := stx then
+    let left : Term := ⟨← compileBody model source left.raw⟩
+    let right : Term := ⟨← compileBody model source right.raw⟩
+    if needsDo right.raw then return (← lowerConditional left (← `(true)) right).raw
+    return (← `($left || $right)).raw
+  else if let some (field, fields) :=
+      if stx.getKind == ``Lean.Parser.Term.doReassign
+      then stateFieldPath object.template stx[0][0][0] else none then
+    let fieldName := storeField object.path field
+    let path := fields.foldl Name.append fieldName.getId
+    let path := mkIdentFrom stx[0][0][0] path
+    let update ← `(Lean.Parser.Term.structInstLVal| $path:ident)
     let value : Term := ⟨← compileBody model source stx[0][4]⟩
+    if source.signature.idle then
+      return (← `(doElem| do
+        let nextValue ← pure $value
+        CRO.updateIdleStore (fun store => { store with $update := nextValue })) : TSyntax `doElem).raw
     return (← `(doElem| do
       let nextValue ← pure $value
       CRO.updateStore (fun store => { store with $update := nextValue })) : TSyntax `doElem).raw
-  else if let some field := object.template.fields.find? (fun field =>
-      stx.isIdent && stx.getId == field.name.getId) then
-    let projection := mkIdent (`Store ++ (storeField object.path field.name.getId).getId)
-    return (← `((← CRO.readField $projection)) : Term).raw
+  else if let some (field, fields) := stateFieldPath object.template stx then
+    let projection := mkIdent (`Store ++ (storeField object.path field).getId)
+    let mut value ← if source.signature.idle then `((← CRO.readIdleField $projection))
+      else `((← CRO.readField $projection))
+    for field in fields do
+      let field := mkIdentFrom stx field (canonical := true)
+      value ← withRef stx `(($value).$field:ident)
+    return value.raw
   else
     match stx with
     | .node info kind args => return .node info kind (← args.mapM (compileBody model source))
@@ -712,6 +849,11 @@ private def compileOperation (model : Compilation) (index : Nat) (body : Term)
   let args ← handler.binders.mapM fun (name, type) =>
     `(Lean.Parser.Term.bracketedBinderF| ($name : $type))
   let body ← withInputs model.objects[operation.owner]! body
+  if operation.signature.idle then
+    let implementation ← `(command|
+      private def $name $inputs:bracketedBinder* :
+          CRO.IdleExecution $(mkIdent `Store) $(mkIdent `Message) Empty := $body)
+    return #[implementation]
   let method ← methodTerm model operation
   let implementation ← `(command|
     private def $name $inputs:bracketedBinder* $args:bracketedBinder* :
@@ -723,7 +865,7 @@ private def compileOperation (model : Compilation) (index : Nat) (body : Term)
   let check ← `(command| example $inputs:bracketedBinder* : $expected := $name $inputTerms*)
   return #[implementation, check]
 
-private def compileScheduler (model : Compilation) (startup : Nat)
+private def compileScheduler (model : Compilation) (startup : Nat) (idle : Option Nat)
     (inputs : Array (TSyntax ``Lean.Parser.Term.bracketedBinderF)) (inputTerms : Array Term) :
     CommandElabM (Array Command) := do
   let mut branches := #[]
@@ -740,7 +882,8 @@ private def compileScheduler (model : Compilation) (startup : Nat)
   let dispatch ← `(command|
     def $(mkIdent `dispatch) $inputs:bracketedBinder* : $(mkIdent `Message) → CRO.Execution $(mkIdent `Store) $(mkIdent `Message) Unit :=
       $dispatchBody)
-  let result := model.operations[startup]!.signature.result
+  let result : Term := if idle.isSome then ⟨(mkIdent ``Unit).raw⟩
+    else model.operations[startup]!.signature.result
   let start ← `(command|
     def $(mkIdent `start) $inputs:bracketedBinder* : CRO.Execution $(mkIdent `Store) $(mkIdent `Message) $result :=
       $(localIdent "cro_handler_" startup) $inputTerms*)
@@ -751,7 +894,12 @@ private def compileScheduler (model : Compilation) (startup : Nat)
         let count ← CRO.drain ($(mkIdent `dispatch) $inputTerms*) steps
         return (result, count)
       startupAndDrain.run ($(mkIdent `initial) $inputTerms*))
-  return #[dispatch, start, run]
+  let some idle := idle | return #[dispatch, start, run]
+  let idleBody ← `(command|
+    def $(mkIdent `idle) $inputs:bracketedBinder* :
+        CRO.IdleExecution $(mkIdent `Store) $(mkIdent `Message) Empty :=
+      $(localIdent "cro_handler_" idle) $inputTerms*)
+  return #[dispatch, start, run, idleBody]
 
 private def compileInputs (bindings : Array InputBinding)
     (parameters : Array (TSyntax ``Lean.Parser.Term.bracketedBinderF)) (inputTerms : Array Term) :
@@ -765,7 +913,7 @@ private def compileInputs (bindings : Array InputBinding)
           CRO.Execution $(mkIdent `Store) $(mkIdent `Message) Unit :=
         CRO.receiveInput $port ($handler $inputTerms*))
 
-private def buildModel (model : Compilation) (startup : Nat) (edges : Array Edges)
+private def buildModel (model : Compilation) (startup : Nat) (idle : Option Nat) (edges : Array Edges)
     (bindings : Array InputBinding) : Model := Id.run do
   let method (index : Nat) : Method :=
     let operation := model.operations[index]!
@@ -775,7 +923,7 @@ private def buildModel (model : Compilation) (startup : Nat) (edges : Array Edge
     let links := object.arguments.toList.filterMap fun (name, value) =>
       match value with
       | .reference index => some (name.toString, model.objects[index]!.declaration.path.toString)
-      | .input _ | .constant _ => none
+      | .input .. | .constant .. => none
     ⟨object.declaration.path.toString, object.declaration.implementation.toString, links⟩
   let indices := List.range model.operations.size
   let methods := indices.map fun index =>
@@ -786,7 +934,7 @@ private def buildModel (model : Compilation) (startup : Nat) (edges : Array Edge
     edges[index]!.toList.eraseDups.map fun (target, kind) => ⟨method index, method target, kind⟩
   let inputs := bindings.toList.map fun binding =>
     (binding.port.getId.toString, method binding.operation)
-  return ⟨objects, methods, calls, method startup, inputs⟩
+  return ⟨objects, methods, calls, method startup, inputs, idle.map method⟩
 
 private def emitConstant {α : Type} [ToExpr α] (name : Name) (value : α) : CommandElabM Unit :=
   liftCoreM <| addAndCompile <| .defnDecl {
@@ -861,16 +1009,21 @@ private def compileSRP (systemName : Name) (model : Model) (edges : Array Edges)
       let some handler := template.handlers.find? (fun handler =>
           handler.name.getId == signature.name.getId)
         | throwErrorAt name "internal error: missing operation '{signature.name.getId}'"
+      if signature.idle && owner != 0 then
+        throwErrorAt handler.name "only the root may implement Idle"
       operations := operations.push { owner, signature, handler }
   let model : Compilation := { objects, operations, inputs }
   let bindings ← ports.mapM (resolveInput model)
   distinct (bindings.map InputBinding.port ++
     #[mkIdent `initial, mkIdent `start, mkIdent `run, mkIdent `dispatch, mkIdent `model,
       mkIdent `Store, mkIdent `Message, mkIdent `backendIR, mkIdent `srp])
+  let idle := operations.findIdx? (·.signature.idle)
+  if idle.isSome then distinct (bindings.map InputBinding.port ++ #[mkIdent `idle])
+  let entry := if idle.isSome then `init else `run
   let some startup := operations.findIdx? (fun operation =>
-      operation.owner == 0 && operation.signature.name.getId == `run &&
+      operation.owner == 0 && operation.signature.name.getId == entry &&
       operation.signature.kind == .sync && operation.signature.arguments.isEmpty)
-    | throwErrorAt implementation "the root needs a parameterless run request"
+    | throwErrorAt implementation "the root needs a parameterless {entry} request"
   let inputBinders ← (List.range inputs.size).toArray.mapM (inputBinder model)
   let inputTerms := inputs.mapIdx fun i _ => (⟨(localIdent "cro_input_" i).raw⟩ : Term)
   let mut bodies := #[]
@@ -897,7 +1050,7 @@ private def compileSRP (systemName : Name) (model : Model) (edges : Array Edges)
       commands := commands.push (← compileActionDeadline model index inputBinders deadline)
   for index in order do
     commands := commands ++ (← compileOperation model index bodies[index]! inputBinders inputTerms)
-  commands := commands ++ (← compileScheduler model startup inputBinders inputTerms)
+  commands := commands ++ (← compileScheduler model startup idle inputBinders inputTerms)
   commands := commands ++ (← compileInputs bindings inputBinders inputTerms)
   let termText (term : Term) : CommandElabM Json := do
     return toJson ((← liftCoreM <| Lean.PrettyPrinter.ppTerm term).pretty)
@@ -906,11 +1059,13 @@ private def compileSRP (systemName : Name) (model : Model) (edges : Array Edges)
       return Json.mkObj [("name", toJson field.name.getId.toString),
         ("type", ← termText field.type), ("initial", ← termText field.initial)]
     let arguments := object.arguments.map fun (name, binding) =>
-      let target := match binding with
-        | .reference index => ("object", toJson index)
-        | .input index => ("input", toJson index)
-        | .constant constant => ("constant", toJson constant.toString)
-      Json.mkObj [("name", toJson name.toString), target]
+      let (target, fields) := match binding with
+        | .reference index => (("object", toJson index), [])
+        | .input index fields => (("input", toJson index), fields)
+        | .constant constant fields => (("constant", toJson constant.toString), fields)
+      let properties := [("name", toJson name.toString), target]
+      Json.mkObj (if fields.isEmpty then properties
+        else properties ++ [("projections", toJson (fields.map Name.toString))])
     return Json.mkObj [("path", toJson object.declaration.path.toString),
       ("implementation", toJson object.declaration.implementation.toString),
       ("parent", toJson object.declaration.parent),
@@ -937,13 +1092,13 @@ private def compileSRP (systemName : Name) (model : Model) (edges : Array Edges)
   let capacity := if ports.isEmpty then nativeQueueCapacity startup order edges else none
   let serialized := (Json.mkObj [("version", toJson (1 : Nat)), ("objects", toJson objects),
     ("operations", toJson exportedOperations), ("inputs", toJson inputs), ("ports", toJson ports),
-    ("startup", toJson startup), ("queueCapacity", toJson capacity)]).compress
+    ("startup", toJson startup), ("idle", toJson idle), ("queueCapacity", toJson capacity)]).compress
   commands := commands.push (← `(command| def $(mkIdent `backendIR) : String := $(stringTerm serialized)))
   elabCommand (← `(command| namespace $name))
   try
     elabCommand (mkNullNode (commands.map TSyntax.raw))
     let systemName ← getCurrNamespace
-    let systemModel := buildModel model startup edges bindings
+    let systemModel := buildModel model startup idle edges bindings
     let plan ← compileSRP systemName systemModel edges timings
     emitConstant (systemName ++ `model) systemModel
     emitConstant (systemName ++ `srp) plan

@@ -142,7 +142,11 @@ The reference runner uses pure Lean state and a release-time queue. Its trace re
 
 Each reactive definition names one interface structure. Use Lean's `structure … extends …` to combine interfaces or add operations. A `Ref Parent` can point to an object exposing a structure that extends `Parent`. Calls through that reference use the operations declared by `Parent` and reach the same static object and state.
 
-Interface fields end in `Request α` or `Action` and can take explicit, nondependent arguments. The elaborator reads the field types from Lean and checks the corresponding handlers. A `where` body supplies every interface operation. Object constructor arguments are named references or values forwarded from the system. State names are reserved within their handlers. The static model covers explicit DSL calls and sends. Effect-summary soundness for arbitrary Lean helpers, parameterized interfaces, handler defaults, timing analysis, and a bare-metal or RTIC backend remain open.
+Interface fields end in `Request α` or `Action` and can take explicit, nondependent arguments. The elaborator reads the field types from Lean and checks the corresponding handlers. A `where` body supplies every interface operation. Object constructor arguments can be named references, Lean constants, or values forwarded from the system. Forwarded values can use field projections, as in `a := A env.console b`. State names are reserved within their handlers. The static model covers explicit DSL calls and sends. Effect-summary soundness for arbitrary Lean helpers, parameterized interfaces, handler defaults, timing analysis, and a bare-metal or RTIC backend remain open.
+
+Within a handler, use `point.y` to project from an object state field and
+`point.x := value` to update one field of a stored structure. Lean checks the
+projection and its type. The update writes back to the current object's state.
 
 ## Validation
 
@@ -204,3 +208,37 @@ static priority.
 with the 100 ms deadline and priority 1 to the unconstrained action. Both
 `root` and `root.b` have ceiling 2. This table is available for scheduler
 generation. Execution-time bounds and deadline feasibility are separate analyses.
+
+### Root initialization and idle
+
+Run [InitIdleExample](Examples/InitIdleExample.lean) with `lake exe init-idle`.
+Its root implements the ordinary Lean structure `CroSystem`. The runtime calls
+`init : Request Unit` once and then enters the root's `idle : Idle` body once. The idle body uses
+Lean's `repeat` loop to sleep for one second, increment the root's
+`UInt32` counter, set A's `point.y` synchronously, and print the new count. It elaborates to an IO-backed computation returning
+`Empty` and runs until interrupted.
+
+The root constructs sibling objects `a := A env.console b` and `b := B`.
+Startup calls A's `updateX` synchronously, which reads B and schedules the
+first periodic update. A's `setY` action changes only A's state. Its `updateX`
+action also reads B synchronously, so its resource footprint includes both
+objects.
+
+After updating `point.x`, A schedules another call to `self.updateX` 400 ms
+after the current activation's baseline. The example uses explicit
+`milliseconds` because bare offsets are in microseconds. The hosted runner
+services these releases while the root is waiting in `env.sleep`. Arbitrary
+`IO` remains outside the idle body's implicit effects.
+
+Actions may be called synchronously with a bare call or explicit `sync`. The
+call returns `Unit` in the caller's execution window and shares its resource
+footprint. An `async` send queues a separate message and can bind a cancellation
+ticket with `let ticket ← async receiver.action`. An immediate send used as a statement
+discards its ticket. A standalone `← after delay receiver.action` also discards
+the ticket, with the same effect as `let _ ← after delay receiver.action`.
+
+As an experiment, qualified synchronous requests can also yield a value
+directly in an expression, as in `point.x := point.y + counter.read`.
+Calls in an expression run left to right. In `if`, `&&`, and `||`
+expressions, calls run only in the branches that are evaluated. Explicit
+`(← counter.read)` remains available.

@@ -35,6 +35,8 @@ def diagrams(program, ceilings):
         path = objects[operation["owner"]]["path"]
         interactions.append(f'  m{index}["{label(path + "." + operation["name"])}"]')
     interactions.append(f'  startup --> m{program["startup"]}')
+    if (idle := program.get("idle")) is not None:
+        interactions.append(f'  idle["Runtime idle"] --> m{idle}')
     for index, port in enumerate(program["ports"]):
         interactions.append(f'  p{index}["{label(port["name"])}"] --> m{port["operation"]}')
     for index, operation in enumerate(operations):

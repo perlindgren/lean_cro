@@ -13,6 +13,7 @@ def require(condition, message):
 def compile_program(program, values):
     require(program["version"] == 1, "unsupported backend export version")
     require(not program["ports"], "external input ports are not supported")
+    require(program.get("idle") is None, "divergent idle bodies are not supported by the native backend")
     inputs = program["inputs"]
     require(all(item["type"] in ("Nat", "Int32", "Console") for item in inputs),
             "native inputs must be Nat, Int32, or Console")
@@ -26,6 +27,8 @@ def compile_program(program, values):
             require(-(2**31) <= value < 2**31, "Int32 input out of range")
     fields = {}
     for obj in program["objects"]:
+        require(not any(argument.get("projections") for argument in obj["arguments"]),
+                "constructor field projections are not supported by the native backend")
         require(not any("constant" in argument for argument in obj["arguments"]),
                 "named constant constructor arguments are not supported by the native backend")
         for field in obj["fields"]:
@@ -68,6 +71,9 @@ def compile_program(program, values):
         while position < len(lines):
             line = lines[position]
             position += 1
+            if line.startswith("let _ ← CRO.enqueueTicket "):
+                # The native subset can enqueue without materializing a cancellation ticket.
+                line = line.replace("CRO.enqueueTicket ", "CRO.enqueue ", 1)
             if update := re.fullmatch(r"let nextValue ← pure \(\(← CRO.readField Store\.(\w+)\) ([+-]) (\w+)\)", line):
                 field, sign, amount = update.groups()
                 require(position < len(lines) and lines[position] ==

@@ -9,3 +9,4 @@ import Examples.TimedActionsExample2
 import Examples.AmountCounter
 import Examples.PointExample
 import Examples.Reflex
+import Examples.InitIdleExample
